@@ -38,7 +38,11 @@ function authorize(...allowedRoles) {
 }
 
 function requireAdmin(req, res, next) {
-  return authorize("Admin")(req, res, next);
+  return authorize("Admin", "SuperAdmin")(req, res, next);
 }
 
-module.exports = { requirePermission, authorize, requireAdmin };
+function requireSuperAdmin(req, res, next) {
+  return authorize("SuperAdmin")(req, res, next);
+}
+
+module.exports = { requirePermission, authorize, requireAdmin, requireSuperAdmin };

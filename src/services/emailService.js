@@ -1,0 +1,151 @@
+"use strict";
+const nodemailer = require("nodemailer");
+const { config }  = require("../config/env");
+
+let _transporter = null;
+
+function getTransporter() {
+  if (_transporter) return _transporter;
+  if (!config.smtp.host || !config.smtp.user) return null;
+
+  _transporter = nodemailer.createTransport({
+    host:   config.smtp.host,
+    port:   config.smtp.port,
+    secure: config.smtp.secure,   // true = 465/SSL, false = STARTTLS
+    auth: {
+      user: config.smtp.user,
+      pass: config.smtp.pass,
+    },
+  });
+  return _transporter;
+}
+
+/**
+ * Send an invitation / account-activation email.
+ *
+ * Dev mode (no SMTP configured): logs the link to the console and returns it
+ * in the response as `dev_invite_link` so manual testing works without SMTP.
+ *
+ * @param {string} to      - recipient email
+ * @param {string} name    - recipient display name
+ * @param {string} token   - raw 64-char hex invite token
+ * @param {string} [role]  - role label for the email body
+ */
+async function sendInviteEmail(to, name, token, role = "user") {
+  const link = `${config.frontendUrl}/activate?token=${token}`;
+  const from = config.smtp.from || "ISMS Platform <noreply@isms.co.ke>";
+
+  if (config.isDev && !config.smtp.host) {
+    console.log(`[EMAIL DEV] ─────────────────────────────────────`);
+    console.log(`[EMAIL DEV]  To:      ${to}`);
+    console.log(`[EMAIL DEV]  Subject: You've been invited to ISMS`);
+    console.log(`[EMAIL DEV]  Hi ${name} — activate your ${role} account:`);
+    console.log(`[EMAIL DEV]  ${link}`);
+    console.log(`[EMAIL DEV] ─────────────────────────────────────`);
+    return { sent: false, dev: true, link, to };
+  }
+
+  const transport = getTransporter();
+  if (!transport) {
+    console.warn("[EMAIL] SMTP not configured — invite not sent to", to);
+    return { sent: false, reason: "smtp_not_configured" };
+  }
+
+  const html = buildInviteHtml(name, role, link);
+  const text = `Hi ${name},\n\nYou've been invited to ISMS as ${role}.\n\nActivate your account here:\n${link}\n\nThis link expires in 48 hours.\n\nISMS Platform`;
+
+  try {
+    const info = await transport.sendMail({
+      from,
+      to,
+      subject: `You've been invited to ISMS — activate your ${role} account`,
+      text,
+      html,
+    });
+    return { sent: true, messageId: info.messageId };
+  } catch (err) {
+    console.error("[EMAIL] Failed to send invite to", to, "—", err.message);
+    return { sent: false, reason: err.message };
+  }
+}
+
+/**
+ * Send a password-reset OTP email (fallback/supplement to SMS).
+ *
+ * @param {string} to    - recipient email
+ * @param {string} name  - recipient display name
+ * @param {string} otp   - 6-digit OTP code
+ */
+async function sendPasswordResetEmail(to, name, otp) {
+  const from = config.smtp.from || "ISMS Platform <noreply@isms.co.ke>";
+
+  if (config.isDev && !config.smtp.host) {
+    console.log(`[EMAIL DEV]  OTP for ${to}: ${otp}`);
+    return { sent: false, dev: true, otp, to };
+  }
+
+  const transport = getTransporter();
+  if (!transport) return { sent: false, reason: "smtp_not_configured" };
+
+  const text = `Hi ${name},\n\nYour ISMS password reset code is: ${otp}\n\nIt expires in 10 minutes. Do not share it.\n\nISMS Platform`;
+  const html = `<p>Hi <strong>${name}</strong>,</p>
+<p>Your ISMS password reset code is:</p>
+<h2 style="letter-spacing:6px">${otp}</h2>
+<p>It expires in <strong>10 minutes</strong>. Do not share it.</p>
+<p>— ISMS Platform</p>`;
+
+  try {
+    const info = await transport.sendMail({
+      from,
+      to,
+      subject: "ISMS — Your password reset code",
+      text,
+      html,
+    });
+    return { sent: true, messageId: info.messageId };
+  } catch (err) {
+    console.error("[EMAIL] Failed to send OTP to", to, "—", err.message);
+    return { sent: false, reason: err.message };
+  }
+}
+
+// ── Email templates ───────────────────────────────────────────────────────────
+
+function buildInviteHtml(name, role, link) {
+  return `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="font-family:Arial,sans-serif;background:#f4f4f5;margin:0;padding:24px">
+  <div style="max-width:520px;margin:0 auto;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,.08)">
+    <div style="background:#1e3a5f;padding:24px 32px">
+      <h1 style="color:#fff;margin:0;font-size:22px">ISMS — Station Flow</h1>
+    </div>
+    <div style="padding:32px">
+      <p style="color:#374151;font-size:16px">Hi <strong>${escHtml(name)}</strong>,</p>
+      <p style="color:#374151">You have been invited to join <strong>ISMS</strong> as <strong>${escHtml(role)}</strong>.</p>
+      <p style="color:#374151">Click the button below to set your password and activate your account:</p>
+      <div style="text-align:center;margin:32px 0">
+        <a href="${escHtml(link)}" style="background:#1e3a5f;color:#fff;text-decoration:none;padding:14px 32px;border-radius:6px;font-size:16px;font-weight:bold;display:inline-block">
+          Activate Account
+        </a>
+      </div>
+      <p style="color:#6b7280;font-size:13px">Or copy this link into your browser:</p>
+      <p style="color:#1d4ed8;font-size:13px;word-break:break-all">${escHtml(link)}</p>
+      <p style="color:#9ca3af;font-size:12px;border-top:1px solid #e5e7eb;padding-top:16px;margin-top:24px">
+        This link expires in <strong>48 hours</strong>. If you did not expect this invitation, ignore this email.
+      </p>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
+function escHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+module.exports = { sendInviteEmail, sendPasswordResetEmail };

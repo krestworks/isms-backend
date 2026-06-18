@@ -24,4 +24,7 @@ router.post("/scheduled",       c.createScheduled);
 router.put("/scheduled/:id",    c.updateScheduled);
 router.delete("/scheduled/:id", c.deleteScheduled);
 
+// Custom report builder
+router.post("/build", c.buildReport);
+
 module.exports = router;

@@ -184,8 +184,13 @@ const ALL_PERMISSIONS = [
   { code: "hr.setup.holidays",             category: "hr",            description: "Manage public holidays and non-working days" },
   { code: "hr.setup.shifts",               category: "hr",            description: "Configure shift patterns" },
 
+  // ── accounts (SuperAdmin — manages business tenants) ─────────────────────
+  { code: "accounts.view",   category: "accounts", description: "View all business accounts" },
+  { code: "accounts.create", category: "accounts", description: "Create a new business account" },
+  { code: "accounts.manage", category: "accounts", description: "Suspend, restore, or delete business accounts" },
+
   // ── business (sub-businesses: Mart, Pharmacy, Restaurant, Bakery) ────────
-  { code: "business.setup.manage",      category: "business", description: "Enable sub-businesses and configure their settings" },
+  { code: "business.setup.manage",      category: "business", description: "Enable sub-businesses and configure their settings (Admin only)" },
   { code: "business.products.view",     category: "business", description: "View products and categories" },
   { code: "business.products.manage",   category: "business", description: "Add, edit and delete products and categories" },
   { code: "business.stock.view",        category: "business", description: "View stock movement history" },
@@ -229,6 +234,10 @@ const MANAGER_DENIED = new Set([
   "auth.users.delete", "auth.roles.manage", "auth.permissions.manage",
   // Only Admin can manage system users and change global settings
   "settings.users.manage", "settings.edit",
+  // Only Admin can enable sub-businesses (mart, pharmacy, restaurant, bakery)
+  "business.setup.manage",
+  // SuperAdmin-only — no one below Admin should touch accounts
+  "accounts.view", "accounts.create", "accounts.manage",
 ]);
 
 // Codes for the Accountant role
@@ -276,11 +285,24 @@ const EMPLOYEE_CODES = [
   "notifications.view",
 ];
 
+const SUPERADMIN_CODES = [
+  "accounts.view", "accounts.create", "accounts.manage",
+  "stations.view", "stations.create", "stations.manage",
+  "settings.view", "settings.users.manage",
+  "auth.users.view", "auth.users.create", "auth.users.edit", "auth.users.delete",
+  "auth.roles.view", "auth.roles.manage",
+];
+
 const ROLES = [
+  {
+    name: "SuperAdmin",
+    description: "Platform administrator — creates and manages all business accounts",
+    permissions: SUPERADMIN_CODES,
+  },
   {
     name: "Admin",
     description: "Full system administrator — access to all modules and station management",
-    permissions: ALL_CODES,
+    permissions: ALL_CODES.filter(c => !["accounts.view", "accounts.create", "accounts.manage"].includes(c)),
   },
   {
     name: "Manager",
@@ -312,6 +334,17 @@ const ROLES = [
 // ── seed users ────────────────────────────────────────────────────────────────
 
 const SEED_USERS = [
+  {
+    email: "superadmin@isms.co.ke",
+    password: "SuperAdmin@1234",
+    name: "Super Admin",
+    phone: "+254700000000",
+    employeeId: "SA-001",
+    activeRole: "SuperAdmin",
+    status: "Active",
+    isEmployee: false,
+    roles: ["SuperAdmin"],
+  },
   {
     email: "admin@isms.co.ke",
     password: "Admin@1234",
@@ -435,60 +468,18 @@ async function main() {
     console.log(`    Roles: ${u.roles.join(", ")}`);
   }
 
-  // 5a. Employee records for isEmployee seed users
-  //     Creates minimal HR records so the Employee Portal works out of the box.
-  console.log("\nSeeding employee records for isEmployee users...");
-  const employeeUsers = SEED_USERS.filter(u => u.isEmployee);
-  for (const u of employeeUsers) {
-    const dbUser = await prisma.user.findUnique({ where: { email: u.email } });
-    if (!dbUser) continue;
-
-    const existing = await prisma.employee.findUnique({ where: { userId: dbUser.id } });
-    if (existing) {
-      console.log(`  Employee record exists for ${u.email}`);
-      continue;
+  // 5b. Set homeLocation for seeded operational users (Manager, Attendant)
+  //     so that resolveStation() can scope them to the Main Branch station.
+  const operationalEmails = ["manager@isms.co.ke", "attendant@isms.co.ke"];
+  for (const email of operationalEmails) {
+    const u = await prisma.user.findUnique({ where: { email } });
+    if (u && !u.homeLocation) {
+      await prisma.user.update({ where: { id: u.id }, data: { homeLocation: station.id } });
+      console.log(`  Set homeLocation for ${email}`);
     }
-
-    // Ensure a "General" department exists for this station
-    let dept = await prisma.department.findFirst({ where: { stationId: station.id, name: "General" } });
-    if (!dept) {
-      dept = await prisma.department.create({
-        data: { name: "General", stationId: station.id, description: "Default department" },
-      });
-    }
-
-    // Ensure an "Attendant" job title exists for this station
-    let jt = await prisma.jobTitle.findFirst({ where: { stationId: station.id, title: "Attendant" } });
-    if (!jt) {
-      jt = await prisma.jobTitle.create({
-        data: { title: "Attendant", departmentId: dept.id, stationId: station.id, grade: "G1" },
-      });
-    }
-
-    await prisma.employee.create({
-      data: {
-        userId:         dbUser.id,
-        employeeNumber: u.employeeId,
-        stationId:      station.id,
-        departmentId:   dept.id,
-        jobTitleId:     jt.id,
-        employmentType: "Full-Time",
-        contractType:   "Permanent",
-        startDate:      new Date("2025-01-15"),
-        status:         "Active",
-        gender:         "Male",
-      },
-    });
-    console.log(`  Created employee record for ${u.email} (${u.employeeId})`);
-
-    // Also set homeLocation on the User so location scope works
-    await prisma.user.update({
-      where:  { id: dbUser.id },
-      data:   { homeLocation: station.id },
-    });
   }
 
-  // 5b. Seed default StationModules for existing stations (HR always enabled)
+  // 5c. Seed default StationModules for existing stations (HR always enabled)
   const ALL_MODULES = ["hr", "fuel", "lpg", "water", "carwash", "auto", "pos", "finance", "compliance"];
   const stations = await prisma.station.findMany();
   for (const s of stations) {
@@ -503,9 +494,10 @@ async function main() {
   console.log(`\nStation modules seeded (HR enabled by default for ${stations.length} station(s))`);
 
   console.log("\nSeed complete. Default credentials:");
-  console.log("  Admin:     admin@isms.co.ke     / Admin@1234    (activeRole: Admin)");
-  console.log("  Manager:   manager@isms.co.ke   / Manager@1234  (activeRole: Manager)");
-  console.log("  Attendant: attendant@isms.co.ke / Attend@1234   (activeRole: Attendant)");
+  console.log("  SuperAdmin: superadmin@isms.co.ke / SuperAdmin@1234 (activeRole: SuperAdmin)");
+  console.log("  Admin:      admin@isms.co.ke      / Admin@1234      (activeRole: Admin)");
+  console.log("  Manager:    manager@isms.co.ke    / Manager@1234    (activeRole: Manager)");
+  console.log("  Attendant:  attendant@isms.co.ke  / Attend@1234     (activeRole: Attendant)");
 }
 
 main()

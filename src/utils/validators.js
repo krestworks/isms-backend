@@ -1,7 +1,8 @@
 "use strict";
 const { body, validationResult } = require("express-validator");
 
-const VALID_ROLES = ["Admin", "Manager", "LocationHead", "Accountant", "Attendant", "Employee"];
+const VALID_ROLES        = ["Admin", "Manager", "LocationHead", "Accountant", "Attendant", "Employee"];
+const ALL_SWITCHABLE_ROLES = [...VALID_ROLES, "SuperAdmin"];
 
 // ── auth ─────────────────────────────────────────────────────────────────────
 
@@ -30,14 +31,15 @@ const resetPasswordRules = [
 ];
 
 const switchRoleRules = [
-  body("role").isIn(VALID_ROLES).withMessage("Invalid role"),
+  body("role").isIn(ALL_SWITCHABLE_ROLES).withMessage("Invalid role"),
 ];
 
 // ── user management ───────────────────────────────────────────────────────────
 
 const createUserRules = [
   body("email").isEmail().normalizeEmail().withMessage("Valid email is required"),
-  body("password")
+  // password is optional when sendInvite=true; the controller handles the invite flow
+  body("password").optional()
     .isLength({ min: 8 }).withMessage("Password must be at least 8 characters")
     .matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/).withMessage("Password must contain uppercase, lowercase, and a number"),
   body("name").isLength({ min: 1 }).trim().withMessage("Name is required"),
@@ -46,6 +48,7 @@ const createUserRules = [
   body("roles.*").optional().isIn(VALID_ROLES).withMessage("Invalid role in roles array"),
   body("isEmployee").optional().isBoolean().withMessage("isEmployee must be a boolean"),
   body("phone").optional().isMobilePhone("any").withMessage("Invalid phone number"),
+  body("sendInvite").optional().isBoolean().withMessage("sendInvite must be a boolean"),
 ];
 
 const assignRolesRules = [

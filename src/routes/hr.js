@@ -63,9 +63,10 @@ router.put("/setup/stations/:stationId/modules", requirePermission("stations.mod
 
 // ── Employees ─────────────────────────────────────────────────────────────────
 
-router.get   ("/employees",                      requirePermission("hr.staff.view"),                              employees.listEmployees);
-router.post  ("/employees",                      requirePermission("hr.staff.create"), onboardEmployeeRules, validate, employees.createEmployee);
-router.get   ("/employees/:id",                  requirePermission("hr.staff.view"),      employees.getEmployee);
+router.get   ("/employees",                      requirePermission("hr.staff.view"),    employees.listEmployees);
+router.post  ("/employees",                      requirePermission("hr.staff.create"),  onboardEmployeeRules, validate, employees.createEmployee);
+router.get   ("/employees/needs-invite",         requirePermission("hr.staff.view"),    employees.listNeedsInvite);
+router.get   ("/employees/:id",                  requirePermission("hr.staff.view"),    employees.getEmployee);
 router.put   ("/employees/:id",                  requirePermission("hr.staff.edit"),      employees.updateEmployee);
 router.post  ("/employees/:id/terminate",        requirePermission("hr.staff.terminate"), employees.terminateEmployee);
 

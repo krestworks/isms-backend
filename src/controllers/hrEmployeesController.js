@@ -1,8 +1,12 @@
 "use strict";
+const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const prisma = require("../config/prisma");
 const { config } = require("../config/env");
 const { resolveStation, canAccessStation } = require("../middleware/station");
+
+const INVITE_TTL_MS = 48 * 60 * 60 * 1000;
+const generateInviteToken = () => crypto.randomBytes(32).toString("hex");
 
 const EMPLOYMENT_TYPES = ["FullTime", "PartTime", "Contract", "Intern"];
 const GENDERS          = ["Male", "Female", "Other"];
@@ -10,6 +14,8 @@ const GENDERS          = ["Male", "Female", "Other"];
 async function buildEmployeeSummary(emp) {
   return {
     id: emp.id,
+    // Display name: prefer linked user, fall back to HR-only name field
+    name: emp.user?.name ?? emp.name ?? null,
     employeeNumber: emp.employeeNumber,
     stationId: emp.stationId,
     employmentType: emp.employmentType,
@@ -31,7 +37,7 @@ async function buildEmployeeSummary(emp) {
     updatedAt: emp.updatedAt,
     user: emp.user
       ? { id: emp.user.id, name: emp.user.name, email: emp.user.email, phone: emp.user.phone, activeRole: emp.user.activeRole, status: emp.user.status }
-      : undefined,
+      : null,
     department: emp.department ? { id: emp.department.id, name: emp.department.name } : null,
     jobTitle: emp.jobTitle ? { id: emp.jobTitle.id, title: emp.jobTitle.title, grade: emp.jobTitle.grade } : null,
   };
@@ -122,54 +128,52 @@ async function createEmployee(req, res, next) {
       if (existing) return res.status(409).json({ success: false, message: "Employee number already in use" });
     }
 
-    let resolvedUserId = userId;
+    let resolvedUserId = userId || null;
 
-    if (!resolvedUserId) {
-      if (!email || !name) {
-        return res.status(422).json({ success: false, message: "email and name are required when not linking an existing user" });
-      }
+    if (resolvedUserId) {
+      // Mode A: Link to an existing system user
+      const existingUser = await prisma.user.findUnique({ where: { id: resolvedUserId } });
+      if (!existingUser) return res.status(404).json({ success: false, message: "User not found" });
+      const alreadyEmployee = await prisma.employee.findUnique({ where: { userId: resolvedUserId } });
+      if (alreadyEmployee) return res.status(409).json({ success: false, message: "This user is already linked to an employee record" });
+      await prisma.user.update({
+        where: { id: resolvedUserId },
+        data: { isEmployee: true, employeeId: empNumber, homeLocation: stationId },
+      });
+    } else if (email) {
+      // Mode B: Email provided — create a Pending system user with invite token so they set their own password
+      if (!name) return res.status(422).json({ success: false, message: "name is required when creating an account via email" });
       const existingUser = await prisma.user.findUnique({ where: { email } });
       if (existingUser) return res.status(409).json({ success: false, message: "A user with this email already exists" });
 
-      const rawPassword = password || `${name.split(" ")[0]}@${new Date().getFullYear()}`;
-      const hashed = await bcrypt.hash(rawPassword, config.bcryptRounds);
-
+      const inviteToken = generateInviteToken();
       const newUser = await prisma.user.create({
         data: {
           email,
-          password: hashed,
+          password: "",
           name,
           phone: phone || undefined,
           employeeId: empNumber,
           isEmployee: true,
           activeRole: "Employee",
-          homeLocation: stationId,   // station ID — not station name
-          status: "Active",
+          homeLocation: stationId,
+          status: "Pending",
+          inviteToken,
+          inviteTokenExpiry: new Date(Date.now() + INVITE_TTL_MS),
         },
       });
-
       const empRole = await prisma.role.findUnique({ where: { name: "Employee" } });
       if (empRole) {
         await prisma.userRole.create({ data: { userId: newUser.id, roleId: empRole.id, stationId: "global" } });
       }
-
       resolvedUserId = newUser.id;
-    } else {
-      const user = await prisma.user.findUnique({ where: { id: resolvedUserId } });
-      if (!user) return res.status(404).json({ success: false, message: "User not found" });
-
-      const alreadyEmployee = await prisma.employee.findUnique({ where: { userId: resolvedUserId } });
-      if (alreadyEmployee) return res.status(409).json({ success: false, message: "This user is already linked to an employee record" });
-
-      await prisma.user.update({
-        where: { id: resolvedUserId },
-        data: { isEmployee: true, employeeId: empNumber, homeLocation: stationId },
-      });
     }
+    // Mode C: No userId, no email — HR-only record. userId stays null, name stored in Employee.name.
 
     const employee = await prisma.employee.create({
       data: {
         userId: resolvedUserId,
+        name: resolvedUserId ? null : (name || null), // only store name here when truly unlinked
         employeeNumber: empNumber,
         stationId,
         departmentId: departmentId || null,
@@ -202,11 +206,51 @@ async function createEmployee(req, res, next) {
       });
     }
 
+    const summary = await buildEmployeeSummary(employee);
+
+    // For Mode B (email-based): return invite link so admin can share it
+    const pendingUser = resolvedUserId
+      ? await prisma.user.findUnique({ where: { id: resolvedUserId }, select: { status: true, inviteToken: true } })
+      : null;
+    const devInviteLink = (config.isDev && pendingUser?.inviteToken)
+      ? `${config.frontendUrl}/activate?token=${pendingUser.inviteToken}`
+      : undefined;
+
     res.status(201).json({
       success: true,
       message: "Employee onboarded successfully",
-      data: await buildEmployeeSummary(employee),
+      data: summary,
+      ...(devInviteLink ? { dev_invite_link: devInviteLink } : {}),
     });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// ── GET /hr/employees/needs-invite ────────────────────────────────────────────
+// Returns employees that have no system account (userId=null) or whose linked
+// account is still Pending activation. Used by the "Add User from HR" flow.
+
+async function listNeedsInvite(req, res, next) {
+  try {
+    const stationId = await resolveStation(req);
+    const where = {
+      ...(stationId ? { stationId } : {}),
+      OR: [
+        { userId: null },
+        { user: { status: "Pending" } },
+      ],
+    };
+
+    const employees = await prisma.employee.findMany({
+      where,
+      include: EMPLOYEE_INCLUDE,
+      orderBy: { createdAt: "desc" },
+      take: 500,
+    });
+
+    const data = await Promise.all(employees.map(buildEmployeeSummary));
+    res.json({ success: true, data });
   } catch (err) {
     next(err);
   }
@@ -463,6 +507,7 @@ module.exports = {
   getEmployee,
   updateEmployee,
   terminateEmployee,
+  listNeedsInvite,
   listAllDisciplinaryRecords,
   listDisciplinaryRecords,
   createDisciplinaryRecord,

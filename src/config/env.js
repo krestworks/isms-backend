@@ -15,6 +15,15 @@ const config = {
 
   bcryptRounds: parseInt(process.env.BCRYPT_ROUNDS || "12", 10),
 
+  smtp: {
+    host:   process.env.SMTP_HOST   || "",
+    port:   parseInt(process.env.SMTP_PORT || "587", 10),
+    secure: process.env.SMTP_SECURE === "true",
+    user:   process.env.SMTP_USER   || "",
+    pass:   process.env.SMTP_PASS   || "",
+    from:   process.env.SMTP_FROM   || "ISMS Platform <noreply@isms.co.ke>",
+  },
+
   at: {
     apiKey:   process.env.AT_API_KEY   || "",
     username: process.env.AT_USERNAME  || "sandbox",
@@ -22,7 +31,7 @@ const config = {
   },
 
   get isProd() { return this.nodeEnv === "production"; },
-  get isDev()  { return this.nodeEnv === "development"; },
+  get isDev()  { return this.nodeEnv !== "production"; },
 };
 
 function validateConfig() {

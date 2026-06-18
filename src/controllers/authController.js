@@ -11,6 +11,9 @@ const {
 const { config } = require("../config/env");
 const { getEffectivePermissions, invalidateCache } = require("../services/permissionService");
 const { sendSMS } = require("../services/smsService");
+const { sendInviteEmail } = require("../services/emailService");
+
+const INVITE_TTL_MS = 48 * 60 * 60 * 1000;
 
 const LOGIN_MAX_ATTEMPTS = 5;
 const LOCKOUT_MINUTES    = 15;
@@ -37,6 +40,7 @@ async function buildUserResponse(user) {
 
   return {
     id: user.id,
+    accountId: user.accountId ?? undefined,
     name: user.name,
     email: user.email,
     phone: user.phone ?? undefined,
@@ -184,6 +188,13 @@ async function login(req, res, next) {
       });
     }
 
+    if (user.status === "Pending") {
+      return res.status(403).json({
+        success: false,
+        message: "Account not activated. Check your email or SMS for an activation link.",
+        code: "ACCOUNT_PENDING",
+      });
+    }
     if (user.status !== "Active") {
       return res.status(403).json({
         success: false,
@@ -495,6 +506,84 @@ async function switchRole(req, res, next) {
   }
 }
 
+// ── Invite / Account Activation ───────────────────────────────────────────────
+// Users created by Admin receive an invite token via email/SMS. They must call
+// POST /auth/invite/accept to set a password and activate their account before
+// they can log in.
+
+async function getInvite(req, res, next) {
+  try {
+    const { token } = req.params;
+    const user = await prisma.user.findFirst({
+      where: {
+        inviteToken: token,
+        inviteTokenExpiry: { gt: new Date() },
+        status: "Pending",
+      },
+      select: { id: true, name: true, email: true, activeRole: true },
+    });
+
+    if (!user) {
+      return res.status(400).json({
+        success: false,
+        message: "Invite link is invalid or has expired. Request a new one from your administrator.",
+        code: "INVALID_INVITE",
+      });
+    }
+
+    res.json({ success: true, data: user });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function acceptInvite(req, res, next) {
+  try {
+    const { token, password } = req.body;
+
+    if (!token || !password) {
+      return res.status(422).json({ success: false, message: "token and password are required" });
+    }
+    if (password.length < 8) {
+      return res.status(422).json({ success: false, message: "Password must be at least 8 characters" });
+    }
+
+    const user = await prisma.user.findFirst({
+      where: {
+        inviteToken: token,
+        inviteTokenExpiry: { gt: new Date() },
+        status: "Pending",
+      },
+    });
+
+    if (!user) {
+      return res.status(400).json({
+        success: false,
+        message: "Invite link is invalid or has expired. Request a new one from your administrator.",
+        code: "INVALID_INVITE",
+      });
+    }
+
+    const hashed = await bcrypt.hash(password, config.bcryptRounds);
+    const activated = await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        password: hashed,
+        status: "Active",
+        inviteToken: null,
+        inviteTokenExpiry: null,
+      },
+    });
+
+    invalidateCache(user.id);
+    await writeAudit(user.id, "auth.account.activated", user.email, "Account activated via invite link", req);
+
+    res.json({ success: true, message: "Account activated successfully. You can now log in." });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   login,
   logout,
@@ -505,4 +594,6 @@ module.exports = {
   requestPasswordReset,
   confirmPasswordReset,
   switchRole,
+  getInvite,
+  acceptInvite,
 };

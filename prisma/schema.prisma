@@ -7,8 +7,25 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+// ── Business Account (tenant managed by SuperAdmin) ──────────────────────────
+
+model Account {
+  id           String   @id @default(cuid())
+  name         String
+  contactEmail String?
+  contactPhone String?
+  status       String   @default("Active") // Active | Suspended | Cancelled
+  createdBy    String?  // SuperAdmin userId
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  users    User[]
+  stations Station[]
+}
+
 model Station {
   id        String    @id @default(cuid())
+  accountId String?
   name      String
   type      String    @default("Branch")
   status    String    @default("Active")
@@ -20,6 +37,8 @@ model Station {
   deletedBy String?
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
+
+  account Account? @relation(fields: [accountId], references: [id])
 }
 
 model Role {
@@ -85,24 +104,28 @@ model UserPermission {
 }
 
 model User {
-  id               String    @id @default(cuid())
-  email            String    @unique
-  password         String
-  name             String
-  phone            String?
-  employeeId       String?
-  isEmployee       Boolean   @default(false)
-  activeRole       String    @default("Employee")
-  homeLocation     String?
-  status           String    @default("Active")
-  loginAttempts    Int       @default(0)
-  lockedUntil      DateTime?
-  lastLogin        DateTime?
-  resetToken       String?
-  resetTokenExpiry DateTime?
-  createdAt        DateTime  @default(now())
-  updatedAt        DateTime  @updatedAt
+  id                 String    @id @default(cuid())
+  accountId          String?
+  email              String    @unique
+  password           String    @default("")
+  name               String
+  phone              String?
+  employeeId         String?
+  isEmployee         Boolean   @default(false)
+  activeRole         String    @default("Employee")
+  homeLocation       String?
+  status             String    @default("Active") // Active | Inactive | Suspended | Pending
+  loginAttempts      Int       @default(0)
+  lockedUntil        DateTime?
+  lastLogin          DateTime?
+  resetToken         String?
+  resetTokenExpiry   DateTime?
+  inviteToken        String?
+  inviteTokenExpiry  DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 
+  account         Account?         @relation(fields: [accountId], references: [id])
   auditLogs       AuditLog[]
   userRoles       UserRole[]
   userPermissions UserPermission[]
@@ -176,7 +199,8 @@ model StationModule {
 
 model Employee {
   id               String    @id @default(cuid())
-  userId           String    @unique
+  userId           String?   @unique
+  name             String?   // stored here only when userId IS NULL (no linked system user)
   employeeNumber   String    @unique
   stationId        String
   departmentId     String?
@@ -199,7 +223,7 @@ model Employee {
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
 
-  user                User                 @relation(fields: [userId], references: [id])
+  user                User?                @relation(fields: [userId], references: [id])
   department          Department?          @relation(fields: [departmentId], references: [id])
   jobTitle            JobTitle?            @relation(fields: [jobTitleId], references: [id])
   attendance          Attendance[]

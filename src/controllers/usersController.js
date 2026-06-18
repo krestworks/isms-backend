@@ -1,11 +1,20 @@
 "use strict";
+const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const prisma = require("../config/prisma");
 const { config } = require("../config/env");
 const { getEffectivePermissions, hasPermission, invalidateCache } = require("../services/permissionService");
+const { sendInviteEmail } = require("../services/emailService");
+const { sendSMS } = require("../services/smsService");
 
-const VALID_ROLES   = ["Admin", "Manager", "LocationHead", "Accountant", "Attendant", "Employee"];
-const VALID_STATUSES = ["Active", "Inactive", "Suspended"];
+// SuperAdmin is excluded from this list — Admins cannot create SuperAdmin users
+const VALID_ROLES    = ["Admin", "Manager", "LocationHead", "Accountant", "Attendant", "Employee"];
+const VALID_STATUSES = ["Active", "Inactive", "Suspended", "Pending"];
+const INVITE_TTL_MS  = 48 * 60 * 60 * 1000;
+
+function generateInviteToken() {
+  return crypto.randomBytes(32).toString("hex");
+}
 
 async function buildUserSummary(user) {
   const userRoles = await prisma.userRole.findMany({
@@ -81,10 +90,19 @@ async function listUsers(req, res, next) {
 // ── POST /users ───────────────────────────────────────────────────────────────
 // Admin: can set homeLocation freely.
 // Manager/LocationHead: homeLocation is forced to their own station.
+//
+// If `password` is omitted (or `sendInvite: true` is passed), the user is
+// created with Pending status and an activation invite is sent via email/SMS.
+// The user must call POST /auth/invite/accept to set their password and go Active.
 
 async function createUser(req, res, next) {
   try {
-    const { email, password, name, phone, employeeId, activeRole = "Employee", homeLocation, isEmployee = false, roles = [] } = req.body;
+    const {
+      email, password, name, phone, employeeId,
+      activeRole = "Employee", homeLocation,
+      isEmployee = false, roles = [],
+      sendInvite,
+    } = req.body;
 
     const existing = await prisma.user.findUnique({ where: { email } });
     if (existing) return res.status(409).json({ success: false, message: "A user with this email already exists" });
@@ -102,7 +120,7 @@ async function createUser(req, res, next) {
       // Non-admins must create users at their own station
       const caller = await prisma.user.findUnique({
         where: { id: req.user.sub },
-        select: { homeLocation: true },
+        select: { homeLocation: true, accountId: true },
       });
       if (!caller?.homeLocation) {
         return res.status(422).json({ success: false, message: "Your account has no home station — cannot create users" });
@@ -110,18 +128,40 @@ async function createUser(req, res, next) {
       resolvedHomeLocation = caller.homeLocation;
     }
 
-    const hashed = await bcrypt.hash(password, config.bcryptRounds);
+    // Determine invite vs direct password
+    const useInvite = sendInvite === true || !password;
+
+    let rawToken  = null;
+    let userStatus = "Active";
+    let hashedPw   = "";
+
+    if (useInvite) {
+      rawToken   = generateInviteToken();
+      userStatus = "Pending";
+    } else {
+      hashedPw = await bcrypt.hash(password, config.bcryptRounds);
+    }
+
+    // Inherit accountId from the creating Admin's account
+    const creator = await prisma.user.findUnique({
+      where: { id: req.user.sub },
+      select: { accountId: true },
+    });
+
     const user = await prisma.user.create({
       data: {
         email,
-        password: hashed,
+        password: hashedPw,
         name,
         phone: phone || undefined,
         employeeId: employeeId || undefined,
         activeRole: defaultRole,
         homeLocation: resolvedHomeLocation,
         isEmployee,
-        status: "Active",
+        status: userStatus,
+        accountId: creator?.accountId || undefined,
+        inviteToken:       rawToken ? rawToken : undefined,
+        inviteTokenExpiry: rawToken ? new Date(Date.now() + INVITE_TTL_MS) : undefined,
       },
     });
 
@@ -150,7 +190,26 @@ async function createUser(req, res, next) {
       }
     }
 
-    res.status(201).json({ success: true, message: "User created successfully", data: await buildUserSummary(user) });
+    const response = {
+      success: true,
+      message: useInvite
+        ? `User created. Activation invite sent to ${email}.`
+        : "User created successfully",
+      data: await buildUserSummary(user),
+    };
+
+    if (useInvite) {
+      const emailResult = await sendInviteEmail(email, name, rawToken, defaultRole);
+      if (phone) {
+        const link = `${config.frontendUrl}/activate?token=${rawToken}`;
+        sendSMS(phone, `You've been added to ISMS as ${defaultRole}. Activate your account: ${link}`).catch(() => {});
+      }
+      if (config.isDev && emailResult.dev) {
+        response.dev_invite_link = emailResult.link;
+      }
+    }
+
+    res.status(201).json(response);
   } catch (err) {
     next(err);
   }
@@ -316,4 +375,167 @@ async function updateUserStatus(req, res, next) {
   }
 }
 
-module.exports = { listUsers, createUser, getUser, updateUser, assignRoles, updateUserStatus };
+// ── POST /users/:id/resend-invite ─────────────────────────────────────────────
+// Admin resends activation invite for a Pending user.
+
+async function resendInvite(req, res, next) {
+  try {
+    const { id } = req.params;
+    const user = await prisma.user.findUnique({ where: { id } });
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+
+    if (user.status !== "Pending") {
+      return res.status(400).json({ success: false, message: "User account is already activated" });
+    }
+
+    const isAdmin = await hasPermission(req.user.sub, "global", "stations.view");
+    if (!isAdmin) {
+      const caller = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { homeLocation: true } });
+      if (caller?.homeLocation !== user.homeLocation) {
+        return res.status(403).json({ success: false, message: "Access denied" });
+      }
+    }
+
+    const rawToken = generateInviteToken();
+    await prisma.user.update({
+      where: { id },
+      data: {
+        inviteToken: rawToken,
+        inviteTokenExpiry: new Date(Date.now() + INVITE_TTL_MS),
+      },
+    });
+
+    const emailResult = await sendInviteEmail(user.email, user.name, rawToken, user.activeRole);
+    if (user.phone) {
+      const link = `${config.frontendUrl}/activate?token=${rawToken}`;
+      sendSMS(user.phone, `Your ISMS activation link (expires 48h): ${link}`).catch(() => {});
+    }
+
+    const response = { success: true, message: `Invite resent to ${user.email}` };
+    if (config.isDev && emailResult.dev) response.dev_invite_link = emailResult.link;
+
+    res.json(response);
+  } catch (err) {
+    next(err);
+  }
+}
+
+// ── POST /users/bulk-invite-from-hr ──────────────────────────────────────────
+// Takes an array of { employeeId, email?, name?, roles, homeLocation? }.
+// For each:
+//   - employeeId with userId=null → creates a Pending user, links to employee
+//   - employeeId with userId + status=Pending → refreshes invite token
+// Returns an array of { employeeId, email, inviteLink? } results.
+
+async function bulkInviteFromHr(req, res, next) {
+  try {
+    const { employees: entries = [] } = req.body;
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return res.status(422).json({ success: false, message: "employees array is required" });
+    }
+
+    const creator = await prisma.user.findUnique({
+      where: { id: req.user.sub },
+      select: { accountId: true, homeLocation: true },
+    });
+
+    const results = [];
+
+    for (const entry of entries) {
+      const { employeeId, email, name: empName, roles = ["Employee"], homeLocation } = entry;
+
+      const emp = await prisma.employee.findUnique({
+        where: { id: employeeId },
+        include: { user: true },
+      });
+      if (!emp) { results.push({ employeeId, error: "Employee not found" }); continue; }
+
+      const rawToken = generateInviteToken();
+      const tokenExpiry = new Date(Date.now() + INVITE_TTL_MS);
+      let userId = emp.userId;
+      let userEmail = email;
+
+      if (!userId) {
+        // Truly unlinked — create a Pending system user
+        if (!email || !empName) { results.push({ employeeId, error: "email and name required for unlinked employee" }); continue; }
+        const exists = await prisma.user.findUnique({ where: { email } });
+        if (exists) { results.push({ employeeId, email, error: "Email already in use" }); continue; }
+
+        const resolvedHome = homeLocation || emp.stationId || creator?.homeLocation || undefined;
+        const newUser = await prisma.user.create({
+          data: {
+            email,
+            password: "",
+            name: empName,
+            isEmployee: true,
+            employeeId: emp.employeeNumber,
+            activeRole: roles[0] || "Employee",
+            homeLocation: resolvedHome,
+            accountId: creator?.accountId || undefined,
+            status: "Pending",
+            inviteToken: rawToken,
+            inviteTokenExpiry: tokenExpiry,
+          },
+        });
+
+        // Assign roles
+        const roleNames = roles.length > 0 ? [...new Set([...roles, "Employee"])] : ["Employee"];
+        for (const roleName of roleNames) {
+          const roleRecord = await prisma.role.findUnique({ where: { name: roleName } });
+          if (!roleRecord) continue;
+          await prisma.userRole.upsert({
+            where: { userId_roleId_stationId: { userId: newUser.id, roleId: roleRecord.id, stationId: "global" } },
+            update: {},
+            create: { userId: newUser.id, roleId: roleRecord.id, stationId: "global" },
+          });
+        }
+
+        // Link employee to the new user
+        await prisma.employee.update({
+          where: { id: emp.id },
+          data: { userId: newUser.id, name: null },
+        });
+        userId = newUser.id;
+        userEmail = email;
+      } else {
+        // Already has a user — refresh invite token
+        userEmail = emp.user?.email || email;
+        await prisma.user.update({
+          where: { id: userId },
+          data: { inviteToken: rawToken, inviteTokenExpiry: tokenExpiry, status: "Pending" },
+        });
+        // Update roles if provided
+        if (roles.length > 0) {
+          const roleNames = [...new Set([...roles, "Employee"])];
+          for (const roleName of roleNames) {
+            const roleRecord = await prisma.role.findUnique({ where: { name: roleName } });
+            if (!roleRecord) continue;
+            await prisma.userRole.upsert({
+              where: { userId_roleId_stationId: { userId, roleId: roleRecord.id, stationId: "global" } },
+              update: {},
+              create: { userId, roleId: roleRecord.id, stationId: "global" },
+            });
+          }
+        }
+      }
+
+      const link = `${config.frontendUrl}/activate?token=${rawToken}`;
+      // Attempt email (non-blocking)
+      const userName = emp.user?.name || empName || "Staff Member";
+      sendInviteEmail(userEmail, userName, rawToken, roles[0] || "Employee").catch(() => {});
+
+      results.push({
+        employeeId,
+        email: userEmail,
+        name: userName,
+        ...(config.isDev ? { dev_invite_link: link } : {}),
+      });
+    }
+
+    res.json({ success: true, data: results });
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = { listUsers, createUser, getUser, updateUser, assignRoles, updateUserStatus, resendInvite, bulkInviteFromHr };

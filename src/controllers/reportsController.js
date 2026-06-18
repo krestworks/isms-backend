@@ -146,8 +146,109 @@ async function deleteScheduled(req, res) {
   } catch (e) { err(res, e.message); }
 }
 
+// ── Custom Report Builder ─────────────────────────────────────────────────────
+
+const MODULE_CONFIG = {
+  Fuel: {
+    model: "fuelSale", stationField: "stationId", dateField: "date", dateIsDateTime: true,
+    available: ["date","fuelType","litres","pricePerLitre","amount","discount","netAmount","attendant","paymentMethod","paymentStatus","customer","receiptNo","pumpNumber"],
+  },
+  LPG: {
+    model: "lpgSale", stationField: "stationId", dateField: "date", dateIsDateTime: true,
+    available: ["date","receiptNo","customer","cylinderSize","quantity","unitPrice","discount","totalAmount","paymentMethod","paymentStatus","attendant","exchangeType"],
+  },
+  Water: {
+    model: "waterProduction", stationField: "stationId", dateField: "date", dateIsDateTime: true,
+    available: ["date","shift","litresProduced","litresWasted","netOutput","operator","status"],
+  },
+  Automotive: {
+    model: "autoServiceRecord", stationField: "stationId", dateField: "date", dateIsDateTime: true,
+    available: ["date","serviceNo","vehicleReg","vehicleMake","customerName","customerPhone","serviceType","technician","estimatedCost","actualCost","status"],
+  },
+  "Car Wash": {
+    model: "carwashSale", stationField: "stationId", dateField: "date", dateIsDateTime: true,
+    available: ["date","receiptNo","vehicleReg","washPackage","attendant","paymentMethod","amount","status"],
+  },
+  Business: {
+    model: "bizSale", stationField: null, viaBusinessId: true, dateField: "date", dateIsDateTime: false,
+    available: ["date","saleRef","subtotal","discount","taxAmount","totalAmount","paymentMethod","amountPaid","cashier","status"],
+  },
+  Inventory: {
+    model: "bizStockMovement", stationField: null, viaBusinessId: true, dateField: "date", dateIsDateTime: false,
+    available: ["date","productName","type","qty","before","after","reference","notes"],
+  },
+  "Finance Revenue": {
+    model: "financeRevenue", stationField: "stationId", dateField: "date", dateIsDateTime: false,
+    available: ["date","module","category","description","amount","paymentMethod","reference","status"],
+  },
+  "Finance Expenses": {
+    model: "financeExpense", stationField: "stationId", dateField: "date", dateIsDateTime: false,
+    available: ["date","module","category","vendor","description","amount","paymentMethod","approvedBy","status"],
+  },
+  HR: {
+    model: "employee", stationField: "stationId", dateField: "startDate", dateIsDateTime: true,
+    available: ["employeeNumber","employmentType","contractType","startDate","endDate","nationalId","gender","salaryGrade","basicSalary","status"],
+  },
+};
+
+async function buildReport(req, res) {
+  try {
+    const { module, fields = [], dateFrom, dateTo } = req.body;
+    const cfg = MODULE_CONFIG[module];
+    if (!cfg) return err(res, `Unknown module: ${module}. Valid: ${Object.keys(MODULE_CONFIG).join(", ")}`, 400);
+
+    const stationId = await resolveStation(req);
+
+    // Sanitize requested fields to only those allowed for the module
+    const safeFields = Array.isArray(fields) && fields.length > 0
+      ? fields.filter(f => cfg.available.includes(f))
+      : cfg.available;
+    if (safeFields.length === 0) return err(res, "No valid fields selected", 400);
+
+    // Build where clause
+    const where = {};
+
+    if (cfg.viaBusinessId) {
+      const businesses = await prisma.bizBusiness.findMany({
+        where: stationId ? { stationId } : {},
+        select: { id: true },
+      });
+      where.businessId = { in: businesses.map(b => b.id) };
+    } else if (cfg.stationField && stationId) {
+      where[cfg.stationField] = stationId;
+    }
+
+    // Date range filter
+    if (dateFrom || dateTo) {
+      const dateWhere = {};
+      if (cfg.dateIsDateTime) {
+        if (dateFrom) dateWhere.gte = new Date(dateFrom + "T00:00:00");
+        if (dateTo)   dateWhere.lte = new Date(dateTo   + "T23:59:59");
+      } else {
+        if (dateFrom) dateWhere.gte = dateFrom;
+        if (dateTo)   dateWhere.lte = dateTo;
+      }
+      if (Object.keys(dateWhere).length) where[cfg.dateField] = dateWhere;
+    }
+
+    // Dynamic Prisma select
+    const select = {};
+    for (const f of safeFields) select[f] = true;
+
+    const rows = await prisma[cfg.model].findMany({
+      where,
+      select,
+      orderBy: { [cfg.dateField]: "desc" },
+      take: 1000,
+    });
+
+    ok(res, { columns: safeFields, rows });
+  } catch (e) { err(res, e.message); }
+}
+
 module.exports = {
   listTemplates, createTemplate, updateTemplate, deleteTemplate,
   listReports, createReport, updateReport, deleteReport,
   listScheduled, createScheduled, updateScheduled, deleteScheduled,
+  buildReport,
 };

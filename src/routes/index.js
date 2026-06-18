@@ -1,6 +1,7 @@
 "use strict";
 const { Router } = require("express");
 const authRoutes        = require("./auth");
+const accountsRoutes    = require("./accounts");
 const usersRoutes       = require("./users");
 const permissionsRoutes = require("./permissions");
 const stationsRoutes    = require("./stations");
@@ -19,6 +20,7 @@ const reportsRoutes     = require("./reports");
 const router = Router();
 
 router.use("/auth",        authRoutes);
+router.use("/accounts",    accountsRoutes);
 router.use("/users",       usersRoutes);
 router.use("/permissions", permissionsRoutes);
 router.use("/stations",    stationsRoutes);

@@ -12,6 +12,8 @@ const {
   requestPasswordReset,
   confirmPasswordReset,
   switchRole,
+  getInvite,
+  acceptInvite,
 } = require("../controllers/authController");
 const {
   loginRules,
@@ -30,6 +32,7 @@ const router = Router();
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 5,
+  skip: () => process.env.NODE_ENV === "test",
   keyGenerator: (req) => {
     const ip = (req.ip || "").replace(/^::ffff:/, "");
     return `login:${ip}:${(req.body?.email || "").toLowerCase()}`;
@@ -43,6 +46,7 @@ const loginLimiter = rateLimit({
 const forgotLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, // 1 hour
   max: 5,
+  skip: () => process.env.NODE_ENV === "test",
   message: { success: false, message: "Too many reset requests. Please try again later." },
   standardHeaders: true,
   legacyHeaders: false,
@@ -53,6 +57,10 @@ router.post("/login",             loginLimiter,   loginRules,          validate,
 router.post("/refresh",                                                           refresh);
 router.post("/password/reset",    forgotLimiter,  forgotPasswordRules, validate, requestPasswordReset);
 router.post("/password/confirm",                  resetPasswordRules,  validate, confirmPasswordReset);
+
+// Invite / account activation (public — user has no token yet)
+router.get( "/invite/:token",                     getInvite);
+router.post("/invite/accept",                     acceptInvite);
 
 // ── Protected routes ──────────────────────────────────────────────────────────
 router.post("/logout",            authenticate,                                   logout);
