@@ -24,9 +24,6 @@ const {
 
 const router = Router();
 
-// 5 attempts per IP+email per 15 minutes — per spec §20.1
-// Keying on IP+email prevents cross-account rate limit consumption while
-// still blocking targeted brute-force against a specific account.
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 5,
