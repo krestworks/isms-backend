@@ -19,8 +19,11 @@ async function listStations(req, res, next) {
     if (!showDeleted) where.deletedAt = null;
     if (status)       where.status = status;
 
+    // Always scope by account — prevents cross-account station leakage
+    if (req.user.accountId) where.accountId = req.user.accountId;
+
     if (!canViewAll) {
-      // Restrict to the user's home station only (homeLocation stores the station ID)
+      // Non-admin: restrict further to their own home station
       const user = await prisma.user.findUnique({
         where: { id: req.user.sub },
         select: { homeLocation: true },
@@ -61,6 +64,9 @@ async function createStation(req, res, next) {
       return res.status(409).json({ success: false, message: "A station with this name already exists" });
     }
 
+    // Inherit accountId from the creating user so the station is scoped to the right business
+    const creator = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { accountId: true } });
+
     const station = await prisma.station.create({
       data: {
         name: name.trim(), type, status,
@@ -68,6 +74,7 @@ async function createStation(req, res, next) {
         address: address?.trim() || null,
         phone: phone?.trim() || null,
         openedOn: openedOn ? new Date(openedOn) : null,
+        accountId: creator?.accountId ?? null,
       },
     });
 

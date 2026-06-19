@@ -1,0 +1,6 @@
+-- AlterTable
+ALTER TABLE `account` ADD COLUMN `address` VARCHAR(191) NULL,
+    ADD COLUMN `country` VARCHAR(191) NULL DEFAULT 'Kenya',
+    ADD COLUMN `logo` LONGTEXT NULL,
+    ADD COLUMN `tagline` VARCHAR(191) NULL,
+    ADD COLUMN `website` VARCHAR(191) NULL;

@@ -163,11 +163,15 @@ async function getAccount(req, res, next) {
 
 async function updateAccount(req, res, next) {
   try {
-    const { name, contactEmail, contactPhone } = req.body;
+    const { name, contactEmail, contactPhone, logo, tagline, website, address, country } = req.body;
 
     const account = await prisma.account.findUnique({ where: { id: req.params.id } });
     if (!account) {
       return res.status(404).json({ success: false, message: "Account not found" });
+    }
+
+    if (logo && logo.length > 2_500_000) {
+      return res.status(422).json({ success: false, message: "Logo file too large. Maximum 1.5 MB." });
     }
 
     const updated = await prisma.account.update({
@@ -176,6 +180,11 @@ async function updateAccount(req, res, next) {
         name:         name         !== undefined ? name         : undefined,
         contactEmail: contactEmail !== undefined ? contactEmail : undefined,
         contactPhone: contactPhone !== undefined ? contactPhone : undefined,
+        logo:         logo         !== undefined ? logo         : undefined,
+        tagline:      tagline      !== undefined ? (tagline  || null) : undefined,
+        website:      website      !== undefined ? (website  || null) : undefined,
+        address:      address      !== undefined ? (address  || null) : undefined,
+        country:      country      !== undefined ? (country  || null) : undefined,
       },
     });
 

@@ -1,13 +1,12 @@
 "use strict";
 const prisma = require("../config/prisma");
-const { resolveStation, canAccessStation } = require("../middleware/station");
+const { resolveStation, canAccessStation, stationScopeWhere, getAccountStationIds } = require("../middleware/station");
 
 // ── Shift Patterns ────────────────────────────────────────────────────────────
 
 async function listShiftPatterns(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
-    const where = stationId ? { stationId } : {};
+    const where = await stationScopeWhere(req);
 
     const patterns = await prisma.shiftPattern.findMany({
       where,
@@ -124,14 +123,13 @@ async function deleteShiftPattern(req, res, next) {
 
 async function listShiftAssignments(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
     const { employeeId, from, to, page = "1", limit = "25" } = req.query;
     const pageNum  = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 25));
 
-    const where = {};
+    const scopeWhere = await stationScopeWhere(req);
+    const where = { ...scopeWhere };
     if (employeeId) where.employeeId = employeeId;
-    if (stationId)  where.stationId  = stationId;
     if (from || to) {
       where.date = {};
       if (from) where.date.gte = new Date(from);
@@ -206,7 +204,7 @@ async function assignShift(req, res, next) {
 
 async function listAttendance(req, res, next) {
   try {
-    const { employeeId, from, to, status, page = "1", limit = "25" } = req.query;
+    const { employeeId, from, to, status, stationId: qStation, page = "1", limit = "25" } = req.query;
     const pageNum  = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 25));
 
@@ -221,9 +219,8 @@ async function listAttendance(req, res, next) {
     } else if (employeeId) {
       where.employeeId = employeeId;
     } else {
-      // Managers are scoped to their station
-      const stationId = await resolveStation(req);
-      if (stationId) where.employee = { stationId };
+      const scopeWhere = await stationScopeWhere(req);
+      if (Object.keys(scopeWhere).length > 0) where.employee = scopeWhere;
     }
 
     if (from || to) {
@@ -311,21 +308,24 @@ async function checkOut(req, res, next) {
 
 async function upsertAttendance(req, res, next) {
   try {
-    const { employeeId, date, checkIn, checkOut, status = "Present", note } = req.body;
+    const { employeeId, date, checkIn, checkOut, status, note } = req.body;
 
     if (!employeeId || !date) {
       return res.status(422).json({ success: false, message: "employeeId and date are required" });
     }
 
     const VALID_STATUSES = ["Present", "Absent", "Late", "HalfDay", "OnLeave"];
-    if (!VALID_STATUSES.includes(status)) {
-      return res.status(422).json({ success: false, message: `status must be one of: ${VALID_STATUSES.join(", ")}` });
+    const resolvedStatus = status || "Present";
+    if (!VALID_STATUSES.includes(resolvedStatus)) {
+      return res.status(422).json({
+        success: false,
+        message: `status must be one of: ${VALID_STATUSES.join(", ")}`,
+      });
     }
 
     const emp = await prisma.employee.findUnique({ where: { id: employeeId } });
     if (!emp) return res.status(404).json({ success: false, message: "Employee not found" });
 
-    // Manager can only record attendance for employees at their own station
     if (!await canAccessStation(req, emp.stationId)) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
@@ -333,31 +333,68 @@ async function upsertAttendance(req, res, next) {
     const dayDate = new Date(date);
     dayDate.setHours(0, 0, 0, 0);
 
+    // Auto-detect if employee is on approved leave that day
+    let finalStatus = resolvedStatus;
+    let autoNote = note || null;
+    if (resolvedStatus !== "OnLeave") {
+      const onLeave = await prisma.leaveRequest.findFirst({
+        where: {
+          employeeId,
+          status: "Approved",
+          startDate: { lte: dayDate },
+          endDate: { gte: dayDate },
+        },
+        include: { leaveType: { select: { name: true } } },
+      });
+      if (onLeave) {
+        finalStatus = "OnLeave";
+        autoNote = `On approved ${onLeave.leaveType.name} leave (${onLeave.leaveRef || onLeave.id.slice(-8)})`;
+      }
+    }
+
+    // Build checkIn/checkOut as full DateTime if only time strings provided (HH:mm)
+    const buildDateTime = (timeOrDt, baseDate) => {
+      if (!timeOrDt) return null;
+      if (timeOrDt.length <= 5) {
+        // HH:mm format — combine with the attendance date
+        const [h, m] = timeOrDt.split(":").map(Number);
+        const dt = new Date(baseDate);
+        dt.setHours(h, m, 0, 0);
+        return dt;
+      }
+      return new Date(timeOrDt);
+    };
+
+    const ciDt = buildDateTime(checkIn, dayDate);
+    const coDt = buildDateTime(checkOut, dayDate);
+
     const record = await prisma.attendance.upsert({
       where: { employeeId_date: { employeeId, date: dayDate } },
       update: {
-        checkIn:    checkIn  ? new Date(checkIn)  : undefined,
-        checkOut:   checkOut ? new Date(checkOut) : undefined,
-        status,
-        note:       note || undefined,
+        checkIn:    ciDt ?? undefined,
+        checkOut:   coDt ?? undefined,
+        status:     finalStatus,
+        note:       autoNote ?? undefined,
         recordedBy: req.user.sub,
       },
       create: {
         employeeId,
         date: dayDate,
-        checkIn:    checkIn  ? new Date(checkIn)  : null,
-        checkOut:   checkOut ? new Date(checkOut) : null,
-        status,
-        note:       note || null,
+        checkIn:    ciDt,
+        checkOut:   coDt,
+        status:     finalStatus,
+        note:       autoNote,
         recordedBy: req.user.sub,
       },
       include: { employee: { include: { user: { select: { id: true, name: true } } } } },
     });
 
-    res.json({ success: true, message: "Attendance record saved", data: record });
-  } catch (err) {
-    next(err);
-  }
+    const warnings = finalStatus === "OnLeave" && resolvedStatus !== "OnLeave"
+      ? ["Employee is on approved leave — status automatically set to OnLeave"]
+      : [];
+
+    res.json({ success: true, message: "Attendance record saved", data: record, warnings });
+  } catch (err) { next(err); }
 }
 
 module.exports = {

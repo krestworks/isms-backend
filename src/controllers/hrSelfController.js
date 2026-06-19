@@ -88,7 +88,8 @@ async function checkIn(req, res, next) {
     const emp = await resolveEmployee(req.user.sub);
     if (!emp) return res.status(404).json({ success: false, message: "No employee record linked to your account" });
 
-    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const now = new Date();
+    const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const existing = await prisma.attendance.findUnique({
       where: { employeeId_date: { employeeId: emp.id, date: today } },
     });
@@ -96,8 +97,8 @@ async function checkIn(req, res, next) {
 
     const record = await prisma.attendance.upsert({
       where: { employeeId_date: { employeeId: emp.id, date: today } },
-      update: { checkIn: new Date(), status: "Present" },
-      create: { employeeId: emp.id, date: today, checkIn: new Date(), status: "Present" },
+      update: { checkIn: now, status: "Present" },
+      create: { employeeId: emp.id, date: today, checkIn: now, status: "Present" },
     });
 
     res.json({ success: true, message: "Checked in", data: record });
@@ -111,7 +112,8 @@ async function checkOut(req, res, next) {
     const emp = await resolveEmployee(req.user.sub);
     if (!emp) return res.status(404).json({ success: false, message: "No employee record linked to your account" });
 
-    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const now = new Date();
+    const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const existing = await prisma.attendance.findUnique({
       where: { employeeId_date: { employeeId: emp.id, date: today } },
     });
@@ -120,7 +122,7 @@ async function checkOut(req, res, next) {
 
     const record = await prisma.attendance.update({
       where: { id: existing.id },
-      data: { checkOut: new Date(), status: "Present" },
+      data: { checkOut: now, status: "Present" },
     });
 
     res.json({ success: true, message: "Checked out", data: record });
@@ -332,6 +334,27 @@ async function getMyDisciplinary(req, res, next) {
   } catch (err) { next(err); }
 }
 
+// ── GET /hr/self/documents ────────────────────────────────────────────────────
+
+async function getMyDocuments(req, res, next) {
+  try {
+    const emp = await resolveEmployee(req.user.sub);
+    if (!emp) return res.status(404).json({ success: false, message: "No employee record linked to your account" });
+
+    const docs = await prisma.employeeDocument.findMany({
+      where: { employeeId: emp.id },
+      select: {
+        id: true, employeeId: true, type: true, fileName: true, fileSize: true,
+        expiresOn: true, status: true, notes: true, caseId: true,
+        uploadedBy: true, uploadedAt: true,
+      },
+      orderBy: { uploadedAt: "desc" },
+    });
+
+    res.json({ success: true, data: docs });
+  } catch (err) { next(err); }
+}
+
 // ── GET /hr/self/payroll ──────────────────────────────────────────────────────
 
 async function getMyPayroll(req, res, next) {
@@ -384,12 +407,71 @@ async function getMyPerformance(req, res, next) {
   } catch (err) { next(err); }
 }
 
+// ── GET /hr/self/notifications ────────────────────────────────────────────────
+
+async function getMyNotifications(req, res, next) {
+  try {
+    const { unreadOnly, page = "1", limit = "30" } = req.query;
+    const pageNum  = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 30));
+    const where = { userId: req.user.sub };
+    if (unreadOnly === "true") where.isRead = false;
+
+    const [notifs, total, unreadCount] = await prisma.$transaction([
+      prisma.notification.findMany({
+        where, orderBy: { createdAt: "desc" },
+        skip: (pageNum - 1) * limitNum, take: limitNum,
+      }),
+      prisma.notification.count({ where }),
+      prisma.notification.count({ where: { userId: req.user.sub, isRead: false } }),
+    ]);
+
+    res.json({ success: true, data: notifs, unreadCount, meta: { page: pageNum, limit: limitNum, total, pages: Math.ceil(total / limitNum) } });
+  } catch (err) { next(err); }
+}
+
+// ── PUT /hr/self/notifications/:id/read ─────────────────────────────────────
+
+async function markNotificationRead(req, res, next) {
+  try {
+    const notif = await prisma.notification.findUnique({ where: { id: req.params.id } });
+    if (!notif) return res.status(404).json({ success: false, message: "Notification not found" });
+    if (notif.userId !== req.user.sub) return res.status(403).json({ success: false, message: "Access denied" });
+
+    await prisma.notification.update({ where: { id: notif.id }, data: { isRead: true, readAt: new Date() } });
+    res.json({ success: true });
+  } catch (err) { next(err); }
+}
+
+// ── PUT /hr/self/notifications/mark-all-read ──────────────────────────────────
+
+async function markAllNotificationsRead(req, res, next) {
+  try {
+    await prisma.notification.updateMany({
+      where: { userId: req.user.sub, isRead: false },
+      data: { isRead: true, readAt: new Date() },
+    });
+    res.json({ success: true });
+  } catch (err) { next(err); }
+}
+
+// ── DELETE /hr/self/notifications ─────────────────────────────────────────────
+
+async function clearNotifications(req, res, next) {
+  try {
+    await prisma.notification.deleteMany({ where: { userId: req.user.sub, isRead: true } });
+    res.json({ success: true });
+  } catch (err) { next(err); }
+}
+
 module.exports = {
   getMe,
   getMyAttendance, checkIn, checkOut,
   getMyLeaves, getLeaveTypes, getMyLeaveBalances, submitLeave, cancelLeave,
   getMyShifts,
   getMyDisciplinary,
+  getMyDocuments,
   getMyPayroll,
   getMyPerformance,
+  getMyNotifications, markNotificationRead, markAllNotificationsRead, clearNotifications,
 };

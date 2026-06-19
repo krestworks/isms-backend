@@ -1,6 +1,6 @@
 "use strict";
 const prisma = require("../config/prisma");
-const { resolveStation, canAccessStation } = require("../middleware/station");
+const { resolveStation, canAccessStation, stationScopeWhere } = require("../middleware/station");
 
 const EMPLOYEE_SELECT = {
   id: true,
@@ -13,13 +13,11 @@ const EMPLOYEE_SELECT = {
 
 async function listTasks(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
     const { employeeId, status, category, page = "1", limit = "50" } = req.query;
     const pageNum  = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.min(200, Math.max(1, parseInt(limit, 10) || 50));
 
-    const where = {};
-    if (stationId)  where.stationId  = stationId;
+    const where = await stationScopeWhere(req);
     if (employeeId) where.employeeId = employeeId;
     if (status)     where.status     = status;
     if (category)   where.category   = category;

@@ -1,26 +1,16 @@
 "use strict";
 const prisma = require("../config/prisma");
-const { hasPermission } = require("../services/permissionService");
+const { resolveStation, stationScopeWhere } = require("../middleware/station");
 
 const ok  = (res, data, status = 200) => res.status(status).json({ success: true,  data });
 const err = (res, msg, status = 500) => res.status(status).json({ success: false, error: msg });
-
-async function resolveStation(req) {
-  const isAdmin = await hasPermission(req.user.sub, "global", "stations.view");
-  if (isAdmin) {
-    const h = req.headers["x-station-id"];
-    return h && h !== "global" ? h : null;
-  }
-  const user = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { homeLocation: true } });
-  return user?.homeLocation ?? null;
-}
 
 // ── Report Templates ──────────────────────────────────────────────────────────
 
 async function listTemplates(req, res) {
   try {
-    const stationId = await resolveStation(req);
-    const data = await prisma.reportTemplate.findMany({ where: { stationId }, orderBy: { createdAt: "desc" } });
+    const where = await stationScopeWhere(req);
+    const data = await prisma.reportTemplate.findMany({ where, orderBy: { createdAt: "desc" } });
     ok(res, data);
   } catch (e) { err(res, e.message); }
 }
@@ -56,9 +46,8 @@ async function deleteTemplate(req, res) {
 
 async function listReports(req, res) {
   try {
-    const stationId = await resolveStation(req);
     const { type, module, status } = req.query;
-    const where = { stationId };
+    const where = await stationScopeWhere(req);
     if (type)   where.type   = type;
     if (module) where.module = module;
     if (status) where.status = status;
@@ -108,9 +97,8 @@ async function deleteReport(req, res) {
 
 async function listScheduled(req, res) {
   try {
-    const stationId = await resolveStation(req);
     const { status } = req.query;
-    const where = { stationId };
+    const where = await stationScopeWhere(req);
     if (status) where.status = status;
     const data = await prisma.scheduledReport.findMany({ where, orderBy: { createdAt: "desc" } });
     ok(res, data);
@@ -197,7 +185,7 @@ async function buildReport(req, res) {
     const cfg = MODULE_CONFIG[module];
     if (!cfg) return err(res, `Unknown module: ${module}. Valid: ${Object.keys(MODULE_CONFIG).join(", ")}`, 400);
 
-    const stationId = await resolveStation(req);
+    const scopeWhere = await stationScopeWhere(req);
 
     // Sanitize requested fields to only those allowed for the module
     const safeFields = Array.isArray(fields) && fields.length > 0
@@ -210,12 +198,12 @@ async function buildReport(req, res) {
 
     if (cfg.viaBusinessId) {
       const businesses = await prisma.bizBusiness.findMany({
-        where: stationId ? { stationId } : {},
+        where: scopeWhere,
         select: { id: true },
       });
       where.businessId = { in: businesses.map(b => b.id) };
-    } else if (cfg.stationField && stationId) {
-      where[cfg.stationField] = stationId;
+    } else if (cfg.stationField && Object.keys(scopeWhere).length > 0) {
+      Object.assign(where, scopeWhere);
     }
 
     // Date range filter

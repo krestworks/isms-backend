@@ -7,6 +7,8 @@ const {
   logout,
   refresh,
   getMe,
+  getMyAccount,
+  updateMyAccount,
   updateProfile,
   changePassword,
   requestPasswordReset,
@@ -65,6 +67,8 @@ router.post("/invite/accept",                     acceptInvite);
 // ── Protected routes ──────────────────────────────────────────────────────────
 router.post("/logout",            authenticate,                                   logout);
 router.get( "/me",                authenticate,                                   getMe);
+router.get( "/my-account",        authenticate,                                   getMyAccount);
+router.put( "/my-account",        authenticate,                                   updateMyAccount);
 router.put( "/profile",           authenticate,                                   updateProfile);
 router.put( "/change-password",   authenticate,  changePasswordRules, validate,  changePassword);
 router.put( "/switch-role",       authenticate,  switchRoleRules,     validate,  switchRole);

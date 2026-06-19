@@ -1,15 +1,12 @@
 "use strict";
 const prisma = require("../config/prisma");
-const { resolveStation, canAccessStation } = require("../middleware/station");
+const { resolveStation, canAccessStation, getAccountStationIds, stationScopeWhere } = require("../middleware/station");
 
 // ── Departments ───────────────────────────────────────────────────────────────
 
 async function listDepartments(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
-    const where = stationId
-      ? { OR: [{ stationId }, { stationId: "global" }] }
-      : {};
+    const where = await stationScopeWhere(req, { includeGlobal: true });
 
     const departments = await prisma.department.findMany({
       where,
@@ -29,6 +26,7 @@ async function listDepartments(req, res, next) {
 async function createDepartment(req, res, next) {
   try {
     const stationId = (await resolveStation(req)) || "global";
+    const accountId = req.user.accountId ?? null;
 
     const { name, description, parentId } = req.body;
 
@@ -41,7 +39,7 @@ async function createDepartment(req, res, next) {
     }
 
     const dept = await prisma.department.create({
-      data: { name: name.trim(), description: description?.trim(), stationId, parentId: parentId || null },
+      data: { name: name.trim(), description: description?.trim(), stationId, parentId: parentId || null, accountId },
       include: { parent: { select: { id: true, name: true } } },
     });
 
@@ -137,13 +135,9 @@ async function deleteDepartment(req, res, next) {
 
 async function listJobTitles(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
     const { departmentId } = req.query;
-
-    const where = {
-      ...(departmentId ? { departmentId } : {}),
-      ...(stationId ? { OR: [{ stationId }, { stationId: "global" }] } : {}),
-    };
+    const where = await stationScopeWhere(req, { includeGlobal: true });
+    if (departmentId) where.departmentId = departmentId;
 
     const titles = await prisma.jobTitle.findMany({
       where,
@@ -163,6 +157,7 @@ async function listJobTitles(req, res, next) {
 async function createJobTitle(req, res, next) {
   try {
     const stationId = (await resolveStation(req)) || "global";
+    const accountId = req.user.accountId ?? null;
 
     const { title, description, departmentId, grade } = req.body;
 
@@ -175,7 +170,7 @@ async function createJobTitle(req, res, next) {
     }
 
     const jt = await prisma.jobTitle.create({
-      data: { title: title.trim(), description: description?.trim(), departmentId: departmentId || null, stationId, grade: grade?.trim() },
+      data: { title: title.trim(), description: description?.trim(), departmentId: departmentId || null, stationId, grade: grade?.trim(), accountId },
       include: { department: { select: { id: true, name: true } } },
     });
 
@@ -265,13 +260,10 @@ async function deleteJobTitle(req, res, next) {
 
 async function getOrgChart(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
+    const scopeWhere = await stationScopeWhere(req, { includeGlobal: true });
 
     async function buildTree(parentId) {
-      const filter = {
-        parentId,
-        ...(stationId ? { OR: [{ stationId }, { stationId: "global" }] } : {}),
-      };
+      const filter = { parentId, ...scopeWhere };
       const nodes = await prisma.department.findMany({
         where: filter,
         include: {

@@ -17,6 +17,7 @@ const self        = require("../controllers/hrSelfController");
 const payroll     = require("../controllers/hrPayrollController");
 const performance = require("../controllers/hrPerformanceController");
 const holidays    = require("../controllers/hrHolidaysController");
+const recruitment = require("../controllers/hrRecruitmentController");
 
 const router = Router();
 
@@ -36,9 +37,14 @@ router.get   ("/self/leaves",               self.getMyLeaves);
 router.post  ("/self/leaves",               self.submitLeave);
 router.put   ("/self/leaves/:id/cancel",    self.cancelLeave);
 router.get   ("/self/shifts",               self.getMyShifts);
-router.get   ("/self/disciplinary",         self.getMyDisciplinary);
-router.get   ("/self/payroll",              self.getMyPayroll);
-router.get   ("/self/performance",          self.getMyPerformance);
+router.get   ("/self/disciplinary",                    self.getMyDisciplinary);
+router.get   ("/self/documents",                       self.getMyDocuments);
+router.get   ("/self/payroll",                         self.getMyPayroll);
+router.get   ("/self/performance",                     self.getMyPerformance);
+router.get   ("/self/notifications",                   self.getMyNotifications);
+router.put   ("/self/notifications/mark-all-read",     self.markAllNotificationsRead);
+router.put   ("/self/notifications/:id/read",          self.markNotificationRead);
+router.delete("/self/notifications",                   self.clearNotifications);
 
 // ── Business Setup ────────────────────────────────────────────────────────────
 
@@ -104,11 +110,15 @@ router.delete("/leaves/types/:id",   requirePermission("hr.setup.leavetypes"),  
 router.get("/leaves/balances",       requirePermission("hr.leaves.view"),       leaves.getLeaveBalances);
 
 // Leave requests
-router.get   ("/leaves",             requirePermission("hr.leaves.view"),        leaves.listLeaveRequests);
-router.post  ("/leaves",             requirePermission("hr.leaves.view"),    submitLeaveRequestRules, validate, leaves.submitLeaveRequest);
-router.get   ("/leaves/:id",         requirePermission("hr.leaves.view"),                                    leaves.getLeaveRequest);
-router.put   ("/leaves/:id/approve", requirePermission("hr.leaves.approve"),  approveLeaveRules, validate,  leaves.approveLeaveRequest);
-router.put   ("/leaves/:id/cancel",  requirePermission("hr.leaves.view"),        leaves.cancelLeaveRequest);
+router.get   ("/leaves",                    requirePermission("hr.leaves.view"),    leaves.listLeaveRequests);
+router.post  ("/leaves",                    requirePermission("hr.leaves.view"),    leaves.submitLeaveRequest);
+router.get   ("/leaves/export",             requirePermission("hr.leaves.view"),    leaves.exportLeaves);
+router.post  ("/leaves/adjust-balance",     requirePermission("hr.leaves.manage"),  leaves.adjustLeaveBalance);
+router.get   ("/leaves/:id",                requirePermission("hr.leaves.view"),    leaves.getLeaveRequest);
+router.get   ("/leaves/:id/slip",           requirePermission("hr.leaves.view"),    leaves.getLeaveSlip);
+router.put   ("/leaves/:id/approve",        requirePermission("hr.leaves.approve"), approveLeaveRules, validate, leaves.approveLeaveRequest);
+router.put   ("/leaves/:id/adjust",         requirePermission("hr.leaves.approve"), leaves.adjustLeaveRequest);
+router.put   ("/leaves/:id/cancel",         requirePermission("hr.leaves.view"),    leaves.cancelLeaveRequest);
 
 // ── Shifts ────────────────────────────────────────────────────────────────────
 
@@ -128,12 +138,19 @@ router.post  ("/attendance/checkin",     requirePermission("hr.attendance.view")
 router.post  ("/attendance/checkout",    requirePermission("hr.attendance.view"),    attendance.checkOut);
 router.post  ("/attendance/manual",      requirePermission("hr.attendance.record"),  attendance.upsertAttendance);
 
+// ── Banks (public within auth) ────────────────────────────────────────────────
+
+router.get("/banks",                  payroll.getBanks);
+router.get("/banks/:code/branches",   payroll.getBankBranches);
+
 // ── Payroll ───────────────────────────────────────────────────────────────────
 
-router.get   ("/payroll",       requirePermission("hr.payroll.view"),    payroll.listPayrolls);
-router.post  ("/payroll",       requirePermission("hr.payroll.process"), payroll.createPayroll);
-router.put   ("/payroll/:id",   requirePermission("hr.payroll.process"), payroll.updatePayroll);
-router.delete("/payroll/:id",   requirePermission("hr.payroll.process"), payroll.deletePayroll);
+router.get   ("/payroll/settings",  requirePermission("hr.payroll.view"),    payroll.getPayrollSettings);
+router.put   ("/payroll/settings",  requirePermission("hr.payroll.process"), payroll.savePayrollSettings);
+router.get   ("/payroll",           requirePermission("hr.payroll.view"),    payroll.listPayrolls);
+router.post  ("/payroll",           requirePermission("hr.payroll.process"), payroll.createPayroll);
+router.put   ("/payroll/:id",       requirePermission("hr.payroll.process"), payroll.updatePayroll);
+router.delete("/payroll/:id",       requirePermission("hr.payroll.process"), payroll.deletePayroll);
 
 // ── Performance Tasks ─────────────────────────────────────────────────────────
 
@@ -141,5 +158,28 @@ router.get   ("/performance",       requirePermission("hr.performance.view"),   
 router.post  ("/performance",       requirePermission("hr.performance.manage"), performance.createTask);
 router.put   ("/performance/:id",   requirePermission("hr.performance.manage"), performance.updateTask);
 router.delete("/performance/:id",   requirePermission("hr.performance.manage"), performance.deleteTask);
+
+// ── Recruitment ───────────────────────────────────────────────────────────────
+
+// Jobs  (static subroutes before /:id)
+router.get   ("/recruitment/jobs",                       requirePermission("hr.recruitment.view"),    recruitment.listJobs);
+router.post  ("/recruitment/jobs",                       requirePermission("hr.recruitment.manage"),  recruitment.createJob);
+router.post  ("/recruitment/jobs/generate-post",         requirePermission("hr.recruitment.manage"),  recruitment.generateJobPostAI);
+router.put   ("/recruitment/jobs/:id",                   requirePermission("hr.recruitment.manage"),  recruitment.updateJob);
+router.post  ("/recruitment/jobs/:id/publish",           requirePermission("hr.recruitment.manage"),  recruitment.publishJob);
+router.post  ("/recruitment/jobs/:id/close",             requirePermission("hr.recruitment.manage"),  recruitment.closeJob);
+router.delete("/recruitment/jobs/:id",                   requirePermission("hr.recruitment.manage"),  recruitment.deleteJob);
+router.get   ("/recruitment/jobs/:id",                   requirePermission("hr.recruitment.view"),    recruitment.getJob);
+
+// Applications
+router.get   ("/recruitment/applications",               requirePermission("hr.recruitment.view"),    recruitment.listApplications);
+router.get   ("/recruitment/applications/:id",           requirePermission("hr.recruitment.view"),    recruitment.getApplication);
+router.put   ("/recruitment/applications/:id/stage",     requirePermission("hr.recruitment.manage"),  recruitment.updateApplicationStage);
+router.put   ("/recruitment/applications/:id/notes",     requirePermission("hr.recruitment.view"),    recruitment.updateApplicationNotes);
+
+// AI features
+router.post  ("/recruitment/applications/:id/screen",   requirePermission("hr.recruitment.manage"),  recruitment.screenApplicationAI);
+router.post  ("/recruitment/applications/:id/questions", requirePermission("hr.recruitment.manage"),  recruitment.generateInterviewQuestions);
+router.post  ("/recruitment/jobs/:id/batch-screen",     requirePermission("hr.recruitment.manage"),  recruitment.batchScreenAI);
 
 module.exports = router;

@@ -1,23 +1,12 @@
 "use strict";
-const { PrismaClient } = require("@prisma/client");
-const prisma = new PrismaClient();
+const prisma = require("../config/prisma");
 const pesapal = require("../services/pesapalService");
+const { resolveStation, canAccessStation, stationScopeWhere } = require("../middleware/station");
 
 const today = () => new Date().toISOString().split("T")[0];
 const saleRef  = () => "BS-"  + Date.now().toString(36).toUpperCase();
 const orderRef = () => "PO-"  + Date.now().toString(36).toUpperCase();
 const kitRef   = () => "KO-"  + Date.now().toString(36).toUpperCase();
-
-async function resolveStation(req) {
-  const { hasPermission } = require("../services/permissionService");
-  const isAdmin = await hasPermission(req.user.sub, "global", "stations.view");
-  if (isAdmin) {
-    const h = req.headers["x-station-id"];
-    return h && h !== "global" ? h : null;
-  }
-  const user = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { homeLocation: true } });
-  return user?.homeLocation ?? null;
-}
 
 const ok  = (res, data, status = 200) => res.status(status).json({ success: true,  data });
 const err = (res, msg, status = 500) => res.status(status).json({ success: false, error: msg });
@@ -26,8 +15,8 @@ const err = (res, msg, status = 500) => res.status(status).json({ success: false
 
 async function listBusinesses(req, res) {
   try {
-    const stationId = await resolveStation(req);
-    const data = await prisma.bizBusiness.findMany({ where: { stationId }, orderBy: { name: "asc" } });
+    const scopeWhere = await stationScopeWhere(req);
+    const data = await prisma.bizBusiness.findMany({ where: scopeWhere, orderBy: { name: "asc" } });
     ok(res, data);
   } catch (e) { err(res, e.message); }
 }

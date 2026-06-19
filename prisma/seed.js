@@ -172,17 +172,23 @@ const ALL_PERMISSIONS = [
   { code: "hr.attendance.view",             category: "hr",            description: "View attendance records" },
   { code: "hr.attendance.record",           category: "hr",            description: "Record and edit attendance" },
   { code: "hr.leaves.view",                 category: "hr",            description: "View leave requests" },
-  { code: "hr.leaves.approve",              category: "hr",            description: "Approve leave requests" },
-  { code: "hr.leave.approve",               category: "hr",            description: "Approve or reject leave requests (spec)" },
-  { code: "hr.payroll.export",              category: "hr",            description: "Generate payroll export" },
+  { code: "hr.leaves.approve",              category: "hr",            description: "Approve or reject leave requests" },
+  { code: "hr.leaves.manage",              category: "hr",            description: "Adjust leave balances and configure leave policy" },
+  { code: "hr.payroll.view",               category: "hr",            description: "View payroll records and payslips" },
+  { code: "hr.payroll.process",            category: "hr",            description: "Create, edit and process payroll runs" },
+  { code: "hr.payroll.export",              category: "hr",            description: "Export payroll data to CSV / statutory returns" },
+  { code: "hr.performance.view",           category: "hr",            description: "View performance tasks and ratings" },
+  { code: "hr.performance.manage",         category: "hr",            description: "Create and manage performance tasks" },
   { code: "hr.disciplinary.view",           category: "hr",            description: "View disciplinary records" },
   { code: "hr.disciplinary.record",         category: "hr",            description: "Log disciplinary actions" },
   { code: "hr.offboard",                    category: "hr",            description: "Execute offboarding process" },
   { code: "hr.setup.departments",           category: "hr",            description: "Create and manage departments" },
   { code: "hr.setup.jobtitles",             category: "hr",            description: "Create and manage job titles" },
   { code: "hr.setup.leavetypes",            category: "hr",            description: "Configure leave types and policies" },
-  { code: "hr.setup.holidays",             category: "hr",            description: "Manage public holidays and non-working days" },
-  { code: "hr.setup.shifts",               category: "hr",            description: "Configure shift patterns" },
+  { code: "hr.setup.holidays",              category: "hr",            description: "Manage public holidays and non-working days" },
+  { code: "hr.setup.shifts",                category: "hr",            description: "Configure shift patterns" },
+  { code: "hr.recruitment.view",            category: "hr",            description: "View jobs, applications and recruitment pipeline" },
+  { code: "hr.recruitment.manage",          category: "hr",            description: "Create jobs, move application stages and trigger AI screening" },
 
   // ── accounts (SuperAdmin — manages business tenants) ─────────────────────
   { code: "accounts.view",   category: "accounts", description: "View all business accounts" },
@@ -252,6 +258,7 @@ const ACCOUNTANT_CODES = [
   "clients.history.view", "clients.statement.export",
   "pos.sales.view", "pos.reports.view",
   "hr.staff.view", "hr.shifts.view", "hr.attendance.view", "hr.leaves.view",
+  "hr.payroll.view", "hr.payroll.export",
   "fuel.sales.view", "fuel.reports.view",
   "fuel.reconciliation.view", "fuel.reconciliation.approve",
   "lpg.sales.view", "lpg.reports.view",
@@ -382,17 +389,55 @@ const SEED_USERS = [
 
 // ── main ──────────────────────────────────────────────────────────────────────
 
+// Emails that belong to the default business account (not SuperAdmin — platform user)
+const ACCOUNT_USER_EMAILS = ["admin@isms.co.ke", "manager@isms.co.ke", "attendant@isms.co.ke"];
+
 async function main() {
   console.log("Seeding database...\n");
 
-  // 1. Station (name no longer @unique — use findFirst)
+  // 0. Default business Account (mimics what SuperAdmin would create)
+  let account = await prisma.account.findFirst({
+    where: { name: "Krestworks Solutions" },
+  });
+  if (!account) {
+    account = await prisma.account.create({
+      data: {
+        name: "Krestworks Solutions",
+        contactEmail: "admin@isms.co.ke",
+        contactPhone: "+254700000001",
+        tagline: "Powering Every Journey",
+        website: "https://krestworks.co.ke",
+        address: "Nairobi, Kenya",
+        country: "Kenya",
+        status: "Active",
+      },
+    });
+    console.log(`Account created: ${account.name} (${account.id})`);
+  } else {
+    // Backfill branding fields on existing account
+    if (!account.tagline) {
+      account = await prisma.account.update({
+        where: { id: account.id },
+        data: { tagline: "Powering Every Journey", website: "https://krestworks.co.ke", address: "Nairobi, Kenya", country: "Kenya" },
+      });
+    }
+    console.log(`Account: ${account.name} (${account.id})`);
+  }
+
+  // 1. Station — link to account
   let station = await prisma.station.findFirst({
     where: { name: "Main Branch", deletedAt: null },
   });
   if (!station) {
     station = await prisma.station.create({
-      data: { name: "Main Branch", type: "Branch", status: "Active" },
+      data: { name: "Main Branch", type: "Branch", status: "Active", accountId: account.id },
     });
+  } else if (!station.accountId) {
+    station = await prisma.station.update({
+      where: { id: station.id },
+      data: { accountId: account.id },
+    });
+    console.log(`  Linked existing station to account`);
   }
   console.log(`Station: ${station.name}`);
 
@@ -432,6 +477,7 @@ async function main() {
   console.log("\nSeeding users...");
   for (const u of SEED_USERS) {
     let user = await prisma.user.findUnique({ where: { email: u.email } });
+    const belongsToAccount = ACCOUNT_USER_EMAILS.includes(u.email);
 
     if (!user) {
       const hashed = await bcrypt.hash(u.password, BCRYPT_ROUNDS);
@@ -444,14 +490,17 @@ async function main() {
           activeRole: u.activeRole,
           status: u.status,
           isEmployee: u.isEmployee,
+          accountId: belongsToAccount ? account.id : undefined,
         },
       });
       console.log(`  Created: ${u.email}`);
     } else {
-      console.log(`  Exists:  ${u.email} (updating activeRole + isEmployee)`);
+      const updateData = { activeRole: u.activeRole, isEmployee: u.isEmployee };
+      if (belongsToAccount && !user.accountId) updateData.accountId = account.id;
+      console.log(`  Exists:  ${u.email} (updating)`);
       user = await prisma.user.update({
         where: { id: user.id },
-        data: { activeRole: u.activeRole, isEmployee: u.isEmployee },
+        data: updateData,
       });
     }
 
@@ -466,6 +515,13 @@ async function main() {
       });
     }
     console.log(`    Roles: ${u.roles.join(", ")}`);
+  }
+
+  // 5a. Backfill accountId on any stations that are still missing it
+  const unlinkedStations = await prisma.station.findMany({ where: { accountId: null, deletedAt: null } });
+  if (unlinkedStations.length > 0) {
+    await prisma.station.updateMany({ where: { accountId: null, deletedAt: null }, data: { accountId: account.id } });
+    console.log(`  Backfilled accountId on ${unlinkedStations.length} station(s)`);
   }
 
   // 5b. Set homeLocation for seeded operational users (Manager, Attendant)

@@ -1,19 +1,9 @@
 "use strict";
 const prisma = require("../config/prisma");
-const { hasPermission } = require("../services/permissionService");
+const { resolveStation, stationScopeWhere } = require("../middleware/station");
 
 const ok  = (res, data, status = 200) => res.status(status).json({ success: true,  data });
 const err = (res, msg, status = 500) => res.status(status).json({ success: false, error: msg });
-
-async function resolveStation(req) {
-  const isAdmin = await hasPermission(req.user.sub, "global", "stations.view");
-  if (isAdmin) {
-    const h = req.headers["x-station-id"];
-    return h && h !== "global" ? h : null;
-  }
-  const user = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { homeLocation: true } });
-  return user?.homeLocation ?? null;
-}
 
 const revRef = () => "REV-" + Date.now().toString(36).toUpperCase();
 const expRef = () => "EXP-" + Date.now().toString(36).toUpperCase();
@@ -22,9 +12,8 @@ const expRef = () => "EXP-" + Date.now().toString(36).toUpperCase();
 
 async function listRevenue(req, res) {
   try {
-    const stationId = await resolveStation(req);
     const { from, to, module, status } = req.query;
-    const where = { stationId };
+    const where = await stationScopeWhere(req);
     if (status) where.status = status;
     if (module) where.module = module;
     if (from || to) {
@@ -70,9 +59,8 @@ async function deleteRevenue(req, res) {
 
 async function listExpenses(req, res) {
   try {
-    const stationId = await resolveStation(req);
     const { from, to, module, status, category } = req.query;
-    const where = { stationId };
+    const where = await stationScopeWhere(req);
     if (status)   where.status   = status;
     if (module)   where.module   = module;
     if (category) where.category = category;
@@ -120,15 +108,16 @@ async function deleteExpense(req, res) {
 
 async function getProfitLoss(req, res) {
   try {
-    const stationId = await resolveStation(req);
+    const scopeWhere = await stationScopeWhere(req);
     const { from, to } = req.query;
     const dateFilter = {};
     if (from) dateFilter.gte = from;
     if (to)   dateFilter.lte = to;
+    const dateClause = Object.keys(dateFilter).length ? { date: dateFilter } : {};
 
     const [revenues, expenses] = await Promise.all([
-      prisma.financeRevenue.findMany({ where: { stationId, ...(Object.keys(dateFilter).length ? { date: dateFilter } : {}), status: "completed" } }),
-      prisma.financeExpense.findMany({ where: { stationId, ...(Object.keys(dateFilter).length ? { date: dateFilter } : {}), status: "paid" } }),
+      prisma.financeRevenue.findMany({ where: { ...scopeWhere, ...dateClause, status: "completed" } }),
+      prisma.financeExpense.findMany({ where: { ...scopeWhere, ...dateClause, status: "paid" } }),
     ]);
 
     const modules = [...new Set([...revenues.map(r => r.module), ...expenses.map(e => e.module)])];
@@ -153,9 +142,8 @@ async function getProfitLoss(req, res) {
 
 async function listBudgets(req, res) {
   try {
-    const stationId = await resolveStation(req);
     const { year, month } = req.query;
-    const where = { stationId };
+    const where = await stationScopeWhere(req);
     if (year)  where.year  = +year;
     if (month) where.month = +month;
     const data = await prisma.financeBudget.findMany({ where, orderBy: [{ year: "desc" }, { month: "desc" }] });

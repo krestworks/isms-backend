@@ -55,6 +55,9 @@ async function listUsers(req, res, next) {
     if (status) where.status = status;
     if (role) where.userRoles = { some: { role: { name: role } } };
 
+    // Always scope by account — prevents cross-account user leakage
+    if (req.user.accountId) where.accountId = req.user.accountId;
+
     if (!isAdmin) {
       // Non-admins only see users assigned to their station
       const caller = await prisma.user.findUnique({

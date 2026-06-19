@@ -16,6 +16,7 @@ const clientsRoutes     = require("./clients");
 const financeRoutes     = require("./finance");
 const settingsRoutes    = require("./settings");
 const reportsRoutes     = require("./reports");
+const inventoryRoutes   = require("./inventory");
 
 const router = Router();
 
@@ -35,6 +36,7 @@ router.use("/crm",         clientsRoutes);
 router.use("/finance",     financeRoutes);
 router.use("/settings",    settingsRoutes);
 router.use("/reports",     reportsRoutes);
+router.use("/inventory",   inventoryRoutes);
 
 // Health check
 router.get("/health", (_req, res) => {

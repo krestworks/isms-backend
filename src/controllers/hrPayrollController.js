@@ -1,6 +1,7 @@
 "use strict";
 const prisma = require("../config/prisma");
-const { resolveStation, canAccessStation } = require("../middleware/station");
+const { resolveStation, canAccessStation, stationScopeWhere } = require("../middleware/station");
+const { KE_BANK_BRANCHES } = require("../data/keBankBranches");
 
 const EMPLOYEE_SELECT = {
   id: true,
@@ -15,13 +16,11 @@ const EMPLOYEE_SELECT = {
 
 async function listPayrolls(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
     const { employeeId, month, status, page = "1", limit = "50" } = req.query;
     const pageNum  = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.min(200, Math.max(1, parseInt(limit, 10) || 50));
 
-    const where = {};
-    if (stationId)  where.stationId  = stationId;
+    const where = await stationScopeWhere(req);
     if (employeeId) where.employeeId = employeeId;
     if (month)      where.month      = month;
     if (status)     where.status     = status;
@@ -163,4 +162,89 @@ async function deletePayroll(req, res, next) {
   }
 }
 
-module.exports = { listPayrolls, createPayroll, updatePayroll, deletePayroll };
+// ── GET /hr/payroll/settings ──────────────────────────────────────────────────
+
+async function getPayrollSettings(req, res, next) {
+  try {
+    const rawStation = await resolveStation(req);
+    const accountId  = req.user?.accountId ?? null;
+    const stationKey = rawStation || (accountId ? `_acct_${accountId}` : "_global_");
+
+    let cfg = await prisma.stationConfig.findUnique({
+      where: { stationId_section: { stationId: stationKey, section: "payroll" } },
+    });
+    // Non-global station with no own settings falls back to global defaults
+    if (!cfg && stationKey !== "_global_") {
+      cfg = await prisma.stationConfig.findUnique({
+        where: { stationId_section: { stationId: "_global_", section: "payroll" } },
+      });
+    }
+    const data = cfg ? JSON.parse(cfg.data) : {};
+    res.json({ success: true, data });
+  } catch (err) { next(err); }
+}
+
+// ── PUT /hr/payroll/settings ──────────────────────────────────────────────────
+
+async function savePayrollSettings(req, res, next) {
+  try {
+    const rawStation = await resolveStation(req);
+    const accountId  = req.user?.accountId ?? null;
+    const stationId  = rawStation || (accountId ? `_acct_${accountId}` : "_global_");
+    const cfg = await prisma.stationConfig.upsert({
+      where:  { stationId_section: { stationId, section: "payroll" } },
+      update: { data: JSON.stringify(req.body) },
+      create: { stationId, section: "payroll", data: JSON.stringify(req.body) },
+    });
+    res.json({ success: true, data: JSON.parse(cfg.data) });
+  } catch (err) { next(err); }
+}
+
+// ── GET /hr/banks ─────────────────────────────────────────────────────────────
+
+const KE_BANKS = [
+  { code: "01", name: "Kenya Commercial Bank (KCB)" },
+  { code: "02", name: "Standard Chartered Bank" },
+  { code: "03", name: "Absa Bank Kenya" },
+  { code: "07", name: "NCBA Bank" },
+  { code: "10", name: "Prime Bank" },
+  { code: "11", name: "Co-operative Bank of Kenya" },
+  { code: "12", name: "National Bank of Kenya" },
+  { code: "14", name: "Oriental Commercial Bank" },
+  { code: "16", name: "Citibank N.A." },
+  { code: "18", name: "Middle East Bank Kenya" },
+  { code: "19", name: "Bank of Africa Kenya" },
+  { code: "20", name: "Equity Bank" },
+  { code: "23", name: "Consolidated Bank of Kenya" },
+  { code: "25", name: "Credit Bank" },
+  { code: "26", name: "Transnational Bank" },
+  { code: "31", name: "I&M Bank" },
+  { code: "35", name: "African Banking Corporation" },
+  { code: "37", name: "Ecobank Kenya" },
+  { code: "39", name: "Family Bank" },
+  { code: "43", name: "Diamond Trust Bank (DTB)" },
+  { code: "49", name: "Stanbic Bank Kenya" },
+  { code: "51", name: "Gulf African Bank" },
+  { code: "53", name: "Victoria Commercial Bank" },
+  { code: "55", name: "First Community Bank" },
+  { code: "57", name: "UBA Kenya Bank" },
+  { code: "61", name: "Sidian Bank" },
+  { code: "63", name: "Kingdom Bank" },
+  { code: "70", name: "Access Bank Kenya" },
+  { code: "72", name: "Salaam Bank" },
+  { code: "74", name: "DIB Bank Kenya" },
+];
+
+function getBanks(req, res) {
+  res.json({ success: true, data: KE_BANKS });
+}
+
+// ── GET /hr/banks/:code/branches ──────────────────────────────────────────────
+
+function getBankBranches(req, res) {
+  const { code } = req.params;
+  const branches = KE_BANK_BRANCHES[code] || [];
+  res.json({ success: true, data: branches });
+}
+
+module.exports = { listPayrolls, createPayroll, updatePayroll, deletePayroll, getPayrollSettings, savePayrollSettings, getBanks, getBankBranches };

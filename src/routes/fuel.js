@@ -8,14 +8,15 @@ const {
   listDeliveries, createDelivery,
   listReconciliations, createReconciliation, approveReconciliation,
   listProducts, upsertProduct, deleteProduct,
-  getSummary,
+  getSummary, getMonthlySummary,
 } = require("../controllers/fuelController");
 
 const router = Router();
 router.use(authenticate);
 
 // ── Summary ───────────────────────────────────────────────────────────────────
-router.get("/summary",    requirePermission("fuel.sales.view"),          getSummary);
+router.get("/summary",                requirePermission("fuel.sales.view"), getSummary);
+router.get("/sales/monthly-summary",  requirePermission("fuel.sales.view"), getMonthlySummary);
 
 // ── Tanks ─────────────────────────────────────────────────────────────────────
 router.get(   "/tanks",           requirePermission("fuel.tanks.view"),    listTanks);

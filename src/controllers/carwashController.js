@@ -1,12 +1,16 @@
-const { PrismaClient } = require("@prisma/client");
+const prisma = require("../config/prisma");
 const permissionService = require("../services/permissionService");
-const prisma = new PrismaClient();
 
 async function resolveStation(req) {
   const hasSV = await permissionService.hasPermission(req.user.sub, "global", "stations.view");
   if (hasSV) {
     const h = req.headers["x-station-id"];
-    return h && h !== "global" ? h : null;
+    if (!h || h === "global") return null;
+    if (req.user.accountId) {
+      const st = await prisma.station.findFirst({ where: { id: h, accountId: req.user.accountId }, select: { id: true } });
+      return st?.id ?? null;
+    }
+    return h;
   }
   const user = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { homeLocation: true } });
   return user?.homeLocation ?? null;

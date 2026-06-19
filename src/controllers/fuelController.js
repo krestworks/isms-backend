@@ -1,29 +1,10 @@
 "use strict";
 const prisma = require("../config/prisma");
-const { hasPermission } = require("../services/permissionService");
+const { resolveStation, stationScopeWhere } = require("../middleware/station");
 
 const FUEL_TYPES    = ["Super", "Diesel", "Kerosene", "V-Power", "Jet A-1", "Heavy Fuel Oil"];
 const TANK_STATUSES = ["operational", "low", "critical", "maintenance"];
 const PAY_METHODS   = ["Cash", "M-Pesa", "Card", "Invoice", "Cheque"];
-
-// ── helpers ───────────────────────────────────────────────────────────────────
-
-/** Resolve the active station for the request.
- *  Managers → their homeLocation station.
- *  Admins    → x-station-id header (required). */
-async function resolveStation(req) {
-  const canViewAll = await hasPermission(req.user.sub, "global", "stations.view");
-  const headerId   = req.headers["x-station-id"];
-
-  if (canViewAll) {
-    if (headerId && headerId !== "global") return headerId;
-    return null; // admin without header → operate across all stations in list calls
-  }
-
-  // Non-admin: always use their homeLocation station
-  const user = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { homeLocation: true } });
-  return user?.homeLocation ?? null;
-}
 
 function toISODay(dateStr) {
   // "2026-05-23" → "2026-05-23T00:00:00.000Z"
@@ -38,8 +19,7 @@ function receiptNo() {
 
 async function listTanks(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
-    const where = stationId ? { stationId } : {};
+    const where = await stationScopeWhere(req);
     const tanks = await prisma.fuelTank.findMany({ where, orderBy: { name: "asc" } });
     res.json({ success: true, data: tanks });
   } catch (err) { next(err); }
@@ -135,10 +115,8 @@ async function recordDip(req, res, next) {
 
 async function listSales(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
     const { from, to, fuelType, paymentMethod } = req.query;
-
-    const where = { ...(stationId ? { stationId } : {}) };
+    const where = await stationScopeWhere(req);
     if (fuelType) where.fuelType = fuelType;
     if (paymentMethod) where.paymentMethod = paymentMethod;
     if (from || to) {
@@ -255,9 +233,8 @@ async function voidSale(req, res, next) {
 
 async function listDeliveries(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
     const { from, to } = req.query;
-    const where = { ...(stationId ? { stationId } : {}) };
+    const where = await stationScopeWhere(req);
     if (from || to) {
       where.date = {};
       if (from) where.date.gte = toISODay(from);
@@ -315,9 +292,8 @@ async function createDelivery(req, res, next) {
 
 async function listReconciliations(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
     const { from, to } = req.query;
-    const where = { ...(stationId ? { stationId } : {}) };
+    const where = await stationScopeWhere(req);
     if (from || to) {
       where.date = {};
       if (from) where.date.gte = toISODay(from);
@@ -381,8 +357,7 @@ async function approveReconciliation(req, res, next) {
 
 async function listProducts(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
-    const where = stationId ? { stationId } : {};
+    const where = await stationScopeWhere(req);
     const products = await prisma.fuelProduct.findMany({ where, orderBy: { fuelType: "asc" } });
     res.json({ success: true, data: products });
   } catch (err) { next(err); }
@@ -432,16 +407,53 @@ async function deleteProduct(req, res, next) {
   } catch (err) { next(err); }
 }
 
+// ── MONTHLY REVENUE SUMMARY (dashboard chart) ─────────────────────────────────
+
+async function getMonthlySummary(req, res, next) {
+  try {
+    const scopeWhere = await stationScopeWhere(req);
+    const months = Math.min(parseInt(req.query.months ?? "6"), 12);
+
+    const results = [];
+    const now = new Date();
+
+    for (let i = months - 1; i >= 0; i--) {
+      const year  = now.getMonth() - i < 0
+        ? now.getFullYear() - 1
+        : now.getFullYear();
+      const month = ((now.getMonth() - i) % 12 + 12) % 12;
+
+      const from = new Date(Date.UTC(year, month, 1));
+      const to   = new Date(Date.UTC(year, month + 1, 0, 23, 59, 59, 999));
+
+      const agg = await prisma.fuelSale.aggregate({
+        where: { ...scopeWhere, date: { gte: from, lte: to } },
+        _sum: { netAmount: true, litres: true },
+        _count: { id: true },
+      });
+
+      results.push({
+        month: from.toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" }),
+        fuel: Math.round(agg._sum.netAmount ?? 0),
+        litres: Math.round(agg._sum.litres ?? 0),
+        transactions: agg._count.id,
+      });
+    }
+
+    res.json({ success: true, data: results });
+  } catch (err) { next(err); }
+}
+
 // ── SUMMARY (dashboard) ───────────────────────────────────────────────────────
 
 async function getSummary(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
+    const scopeWhere = await stationScopeWhere(req);
     const today     = new Date().toISOString().split("T")[0];
     const from      = toISODay(today);
     const to        = new Date(`${today}T23:59:59.999Z`);
 
-    const saleWhere = { date: { gte: from, lte: to }, ...(stationId ? { stationId } : {}) };
+    const saleWhere = { ...scopeWhere, date: { gte: from, lte: to } };
 
     const [todaySales, tanks, criticalTanks] = await Promise.all([
       prisma.fuelSale.aggregate({
@@ -449,8 +461,8 @@ async function getSummary(req, res, next) {
         _sum: { netAmount: true, litres: true },
         _count: { id: true },
       }),
-      prisma.fuelTank.count({ where: stationId ? { stationId } : {} }),
-      prisma.fuelTank.count({ where: { status: { in: ["low", "critical"] }, ...(stationId ? { stationId } : {}) } }),
+      prisma.fuelTank.count({ where: scopeWhere }),
+      prisma.fuelTank.count({ where: { ...scopeWhere, status: { in: ["low", "critical"] } } }),
     ]);
 
     res.json({
@@ -472,5 +484,5 @@ module.exports = {
   listDeliveries, createDelivery,
   listReconciliations, createReconciliation, approveReconciliation,
   listProducts, upsertProduct, deleteProduct,
-  getSummary,
+  getSummary, getMonthlySummary,
 };

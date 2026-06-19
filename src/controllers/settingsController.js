@@ -1,19 +1,9 @@
 "use strict";
 const prisma = require("../config/prisma");
-const { hasPermission } = require("../services/permissionService");
+const { resolveStation, stationScopeWhere } = require("../middleware/station");
 
 const ok  = (res, data, status = 200) => res.status(status).json({ success: true,  data });
 const err = (res, msg, status = 500) => res.status(status).json({ success: false, error: msg });
-
-async function resolveStation(req) {
-  const isAdmin = await hasPermission(req.user.sub, "global", "stations.view");
-  if (isAdmin) {
-    const h = req.headers["x-station-id"];
-    return h && h !== "global" ? h : null;
-  }
-  const user = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { homeLocation: true } });
-  return user?.homeLocation ?? null;
-}
 
 // ── Station Config (key-value JSON blobs per section) ─────────────────────────
 
@@ -43,8 +33,8 @@ async function setConfig(req, res) {
 
 async function listVatRates(req, res) {
   try {
-    const stationId = await resolveStation(req);
-    const data = await prisma.vatRate.findMany({ where: { stationId }, orderBy: { createdAt: "asc" } });
+    const where = await stationScopeWhere(req);
+    const data = await prisma.vatRate.findMany({ where, orderBy: { createdAt: "asc" } });
     ok(res, data);
   } catch (e) { err(res, e.message); }
 }

@@ -1,22 +1,10 @@
 "use strict";
 const prisma = require("../config/prisma");
-const { resolveStation, canAccessStation } = require("../middleware/station");
+const { resolveStation, canAccessStation, stationScopeWhere } = require("../middleware/station");
 
 async function listHolidays(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
-    const { year } = req.query;
-
-    const where = stationId
-      ? { OR: [{ stationId }, { stationId: "global" }] }
-      : {};
-
-    if (year) {
-      const y = parseInt(year, 10);
-      where.OR = (where.OR || [{ stationId: "global" }]).map(c => c);
-      // Filter by year for non-recurring; recurring ones always apply
-      // We return all and let the client filter by year for recurring
-    }
+    const where = await stationScopeWhere(req, { includeGlobal: true });
 
     const holidays = await prisma.publicHoliday.findMany({
       where,

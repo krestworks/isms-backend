@@ -234,9 +234,11 @@ async function getPermissionMatrix(req, res, next) {
 
 // ── Roles CRUD ────────────────────────────────────────────────────────────────
 
-async function listRoles(_req, res, next) {
+async function listRoles(req, res, next) {
   try {
+    const isSuperAdmin = req.user?.activeRole === "SuperAdmin";
     const roles = await prisma.role.findMany({
+      where: isSuperAdmin ? {} : { name: { not: "SuperAdmin" } },
       orderBy: { name: "asc" },
       include: {
         rolePermissions: { include: { permission: { select: { code: true } } } },

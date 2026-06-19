@@ -1,6 +1,5 @@
-const { PrismaClient } = require("@prisma/client");
+const prisma = require("../config/prisma");
 const permissionService = require("../services/permissionService");
-const prisma = new PrismaClient();
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -8,7 +7,12 @@ async function resolveStation(req) {
   const hasSV = await permissionService.hasPermission(req.user.sub, "global", "stations.view");
   if (hasSV) {
     const h = req.headers["x-station-id"];
-    return h && h !== "global" ? h : null;
+    if (!h || h === "global") return null;
+    if (req.user.accountId) {
+      const st = await prisma.station.findFirst({ where: { id: h, accountId: req.user.accountId }, select: { id: true } });
+      return st?.id ?? null;
+    }
+    return h;
   }
   const user = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { homeLocation: true } });
   return user?.homeLocation ?? null;
@@ -100,19 +104,64 @@ exports.createSale = async (req, res) => {
     const { date, customer, cylinderSize, quantity = 1, unitPrice, discount = 0,
       paymentMethod = "Cash", paymentStatus = "paid", attendant, exchangeType = "Exchange" } = req.body;
     if (!date || !cylinderSize || unitPrice == null) return res.status(400).json({ success: false, message: "date, cylinderSize, unitPrice required" });
-    const qty = +quantity; const price = +unitPrice; const disc = +discount;
-    const totalAmount = qty * price - disc;
-    const data = await prisma.lpgSale.create({
-      data: { stationId, date: toISO(date), receiptNo: receiptNo(), customer, cylinderSize, quantity: qty,
-        unitPrice: price, discount: disc, totalAmount, paymentMethod, paymentStatus, attendant, exchangeType }
+    const qty = +quantity;
+
+    // Validate available cylinder stock before recording sale
+    const availableCount = await prisma.lpgCylinder.count({
+      where: { stationId, size: cylinderSize, status: "available" },
     });
+    if (availableCount < qty) {
+      return res.status(422).json({
+        success: false,
+        message: `Insufficient stock: only ${availableCount} × ${cylinderSize} cylinder(s) available`,
+      });
+    }
+
+    const price = +unitPrice; const disc = +discount;
+    const totalAmount = qty * price - disc;
+
+    // Record sale and mark cylinders as sold in one transaction
+    const [data] = await prisma.$transaction(async (tx) => {
+      const sale = await tx.lpgSale.create({
+        data: { stationId, date: toISO(date), receiptNo: receiptNo(), customer, cylinderSize, quantity: qty,
+          unitPrice: price, discount: disc, totalAmount, paymentMethod, paymentStatus, attendant, exchangeType }
+      });
+      // Deduct stock: mark the first `qty` available cylinders of this size as sold
+      const toMark = await tx.lpgCylinder.findMany({
+        where: { stationId, size: cylinderSize, status: "available" },
+        select: { id: true },
+        take: qty,
+        orderBy: { createdAt: "asc" },
+      });
+      await tx.lpgCylinder.updateMany({
+        where: { id: { in: toMark.map(c => c.id) } },
+        data: { status: "sold" },
+      });
+      return [sale];
+    });
+
     res.status(201).json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
 exports.voidSale = async (req, res) => {
   try {
-    await prisma.lpgSale.update({ where: { id: req.params.id }, data: { paymentStatus: "voided" } });
+    const sale = await prisma.lpgSale.findUnique({ where: { id: req.params.id } });
+    if (!sale) return res.status(404).json({ success: false, message: "Sale not found" });
+    await prisma.$transaction(async (tx) => {
+      await tx.lpgSale.update({ where: { id: req.params.id }, data: { paymentStatus: "voided" } });
+      // Return cylinders to available stock
+      const toRestore = await tx.lpgCylinder.findMany({
+        where: { stationId: sale.stationId, size: sale.cylinderSize, status: "sold" },
+        select: { id: true },
+        take: sale.quantity,
+        orderBy: { updatedAt: "desc" },
+      });
+      await tx.lpgCylinder.updateMany({
+        where: { id: { in: toRestore.map(c => c.id) } },
+        data: { status: "available" },
+      });
+    });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };

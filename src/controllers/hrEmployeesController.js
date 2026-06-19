@@ -3,7 +3,7 @@ const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const prisma = require("../config/prisma");
 const { config } = require("../config/env");
-const { resolveStation, canAccessStation } = require("../middleware/station");
+const { resolveStation, canAccessStation, getAccountStationIds, stationScopeWhere } = require("../middleware/station");
 
 const INVITE_TTL_MS = 48 * 60 * 60 * 1000;
 const generateInviteToken = () => crypto.randomBytes(32).toString("hex");
@@ -28,6 +28,10 @@ async function buildEmployeeSummary(emp) {
     address: emp.address,
     emergencyContact: emp.emergencyContact ? JSON.parse(emp.emergencyContact) : null,
     bankDetails: emp.bankDetails ? JSON.parse(emp.bankDetails) : null,
+    kraPin: emp.kraPin,
+    shaNo: emp.shaNo,
+    nssfNo: emp.nssfNo,
+    paymentMethod: emp.paymentMethod,
     salaryGrade: emp.salaryGrade,
     basicSalary: emp.basicSalary,
     status: emp.status,
@@ -61,9 +65,14 @@ async function listEmployees(req, res, next) {
     const where = {};
     if (status)       where.status       = status;
     if (departmentId) where.departmentId = departmentId;
-    // Non-admin users are always scoped to their station.
-    // Admin without x-station-id sees all stations.
-    if (stationId)    where.stationId    = stationId;
+
+    if (stationId) {
+      where.stationId = stationId;
+    } else if (req.user.accountId) {
+      // Admin viewing all stations — still scope to their account's stations only
+      const accountStationIds = await getAccountStationIds(req.user.accountId);
+      if (accountStationIds) where.stationId = { in: accountStationIds };
+    }
 
     const [employees, total] = await prisma.$transaction([
       prisma.employee.findMany({
@@ -96,6 +105,7 @@ async function createEmployee(req, res, next) {
       startDate, endDate,
       nationalId, dateOfBirth, gender, address,
       emergencyContact, bankDetails,
+      kraPin, shaNo, nssfNo, paymentMethod,
       salaryGrade, basicSalary,
     } = req.body;
 
@@ -118,11 +128,14 @@ async function createEmployee(req, res, next) {
     const station = await prisma.station.findUnique({ where: { id: stationId } });
     if (!station) return res.status(404).json({ success: false, message: "Station not found" });
 
-    // Generate or validate employee number
+    // Generate or validate employee number — [STATION_PREFIX][YY]-[NNNN]
     let empNumber = employeeNumber?.trim();
     if (!empNumber) {
-      const count = await prisma.employee.count();
-      empNumber = `EMP-${String(count + 1).padStart(4, "0")}`;
+      // Derive prefix from station name: first 3 uppercase letters
+      const prefix = station.name.replace(/[^A-Za-z0-9]/g, "").slice(0, 3).toUpperCase();
+      const yy = String(new Date().getFullYear()).slice(-2);
+      const stationCount = await prisma.employee.count({ where: { stationId } });
+      empNumber = `${prefix}${yy}-${String(stationCount + 1).padStart(4, "0")}`;
     } else {
       const existing = await prisma.employee.findUnique({ where: { employeeNumber: empNumber } });
       if (existing) return res.status(409).json({ success: false, message: "Employee number already in use" });
@@ -188,6 +201,10 @@ async function createEmployee(req, res, next) {
         address: address || null,
         emergencyContact: emergencyContact ? JSON.stringify(emergencyContact) : null,
         bankDetails: bankDetails ? JSON.stringify(bankDetails) : null,
+        kraPin: kraPin || null,
+        shaNo: shaNo || null,
+        nssfNo: nssfNo || null,
+        paymentMethod: paymentMethod || null,
         salaryGrade: salaryGrade || null,
         basicSalary: basicSalary ? parseFloat(basicSalary) : null,
         status: "Active",
@@ -234,8 +251,14 @@ async function createEmployee(req, res, next) {
 async function listNeedsInvite(req, res, next) {
   try {
     const stationId = await resolveStation(req);
+    const stationFilter = stationId
+      ? { stationId }
+      : req.user.accountId
+        ? { stationId: { in: await getAccountStationIds(req.user.accountId) ?? [] } }
+        : {};
+
     const where = {
-      ...(stationId ? { stationId } : {}),
+      ...stationFilter,
       OR: [
         { userId: null },
         { user: { status: "Pending" } },
@@ -295,6 +318,7 @@ async function updateEmployee(req, res, next) {
       startDate, endDate,
       nationalId, dateOfBirth, gender, address,
       emergencyContact, bankDetails,
+      kraPin, shaNo, nssfNo, paymentMethod,
       salaryGrade, basicSalary,
       // stationId intentionally not accepted — use the admin transfer endpoint
     } = req.body;
@@ -328,6 +352,10 @@ async function updateEmployee(req, res, next) {
         address:         address        !== undefined ? (address        || null) : undefined,
         emergencyContact: emergencyContact !== undefined ? (emergencyContact ? JSON.stringify(emergencyContact) : null) : undefined,
         bankDetails:     bankDetails    !== undefined ? (bankDetails ? JSON.stringify(bankDetails) : null) : undefined,
+        kraPin:          kraPin         !== undefined ? (kraPin    || null) : undefined,
+        shaNo:           shaNo          !== undefined ? (shaNo     || null) : undefined,
+        nssfNo:          nssfNo         !== undefined ? (nssfNo    || null) : undefined,
+        paymentMethod:   paymentMethod  !== undefined ? (paymentMethod || null) : undefined,
         salaryGrade:     salaryGrade    !== undefined ? (salaryGrade    || null) : undefined,
         basicSalary:     basicSalary    !== undefined ? (basicSalary ? parseFloat(basicSalary) : null) : undefined,
       },
@@ -380,13 +408,13 @@ async function terminateEmployee(req, res, next) {
 
 async function listAllDisciplinaryRecords(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
     const { employeeId, stage, category } = req.query;
     const where = {};
     if (employeeId) {
       where.employeeId = employeeId;
-    } else if (stationId) {
-      where.employee = { stationId };
+    } else {
+      const scopeWhere = await stationScopeWhere(req);
+      if (Object.keys(scopeWhere).length > 0) where.employee = scopeWhere;
     }
     if (stage)    where.stage    = stage;
     if (category) where.category = category;

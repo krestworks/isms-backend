@@ -14,6 +14,11 @@ model Account {
   name         String
   contactEmail String?
   contactPhone String?
+  logo         String?  @db.LongText  // base64 data URL of business logo
+  tagline      String?
+  website      String?
+  address      String?
+  country      String?  @default("Kenya")
   status       String   @default("Active") // Active | Suspended | Cancelled
   createdBy    String?  // SuperAdmin userId
   createdAt    DateTime @default(now())
@@ -131,6 +136,7 @@ model User {
   userPermissions UserPermission[]
   refreshTokens   RefreshToken[]
   employee        Employee?
+  notifications   Notification[]
 }
 
 // One row per active session — supports multi-device and per-session revocation
@@ -152,6 +158,7 @@ model RefreshToken {
 // stationId = "global" means applicable across all stations
 model Department {
   id          String   @id @default(cuid())
+  accountId   String?
   name        String
   description String?
   stationId   String   @default("global")
@@ -163,12 +170,14 @@ model Department {
   children  Department[] @relation("DeptTree")
   employees Employee[]
   jobTitles JobTitle[]
+  jobs      Job[]
 
-  @@unique([name, stationId])
+  @@unique([name, stationId, accountId])
 }
 
 model JobTitle {
   id           String   @id @default(cuid())
+  accountId    String?
   title        String
   description  String?
   departmentId String?
@@ -180,7 +189,7 @@ model JobTitle {
   department Department? @relation(fields: [departmentId], references: [id])
   employees  Employee[]
 
-  @@unique([title, stationId])
+  @@unique([title, stationId, accountId])
 }
 
 // Which modules are enabled per station; HR is seeded as enabled by default
@@ -213,8 +222,12 @@ model Employee {
   dateOfBirth      DateTime?
   gender           String?
   address          String?   @db.Text
-  emergencyContact String?   @db.Text
-  bankDetails      String?   @db.Text
+  emergencyContact String?   @db.Text  // JSON: { name, phone, relation }
+  bankDetails      String?   @db.Text  // JSON: { bankName, bankCode, accountNo, branchCode, paymentMethod }
+  kraPin           String?
+  shaNo            String?   // SHA (Social Health Authority) number
+  nssfNo           String?
+  paymentMethod    String?   // Cash | MobileMoney | Bank
   salaryGrade      String?
   basicSalary      Float?
   status           String    @default("Active")
@@ -304,6 +317,7 @@ model LeaveType {
   accrualType       String   @default("annual")
   excludeHolidays   Boolean  @default(true)
   excludeWeekends   Boolean  @default(true)
+  requiresDocument  Boolean  @default(false)
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
@@ -328,9 +342,9 @@ model LeaveBalance {
   employeeId  String
   leaveTypeId String
   year        Int
-  total       Int
-  used        Int    @default(0)
-  pending     Int    @default(0)
+  total       Float
+  used        Float  @default(0)
+  pending     Float  @default(0)
 
   employee  Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   leaveType LeaveType @relation(fields: [leaveTypeId], references: [id])
@@ -339,22 +353,42 @@ model LeaveBalance {
 }
 
 model LeaveRequest {
-  id          String    @id @default(cuid())
-  employeeId  String
-  leaveTypeId String
-  startDate   DateTime
-  endDate     DateTime
-  days        Int
-  reason      String?
-  status      String    @default("Pending")
-  approvedBy  String?
-  approvedAt  DateTime?
-  note        String?
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
+  id             String    @id @default(cuid())
+  leaveRef       String?   // Sequential human-readable ref e.g. LV-202606-0001
+  employeeId     String
+  leaveTypeId    String
+  startDate      DateTime
+  endDate        DateTime
+  days           Float     // Float to support half-days (0.5)
+  isHalfDay      Boolean   @default(false)
+  halfDayPeriod  String?   // AM | PM — only when isHalfDay = true
+  reason         String?
+  status         String    @default("Pending")
+  approvedBy     String?
+  approvedAt     DateTime?
+  note           String?
+  appliedBy      String?   // userId of HR who submitted on behalf of employee
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
 
   employee  Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   leaveType LeaveType @relation(fields: [leaveTypeId], references: [id])
+}
+
+// ── Notifications ─────────────────────────────────────────────────────────────
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  type      String    // leave_approved | leave_rejected | leave_adjusted | leave_cancelled | disciplinary | system
+  title     String
+  message   String    @db.Text
+  link      String?   // frontend route
+  isRead    Boolean   @default(false)
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 // ── Employee Documents ─────────────────────────────────────────────────────────
@@ -1310,4 +1344,250 @@ model ScheduledReport {
   status     String   @default("active")
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
+}
+
+// ── Recruitment Module ─────────────────────────────────────────────────────────
+
+model Job {
+  id               String    @id @default(cuid())
+  jobCode          String?   // JOB-YYYYMM-NNNN
+  stationId        String
+  title            String
+  departmentId     String?
+  description      String    @db.Text
+  requirements     String?   @db.Text
+  responsibilities String?   @db.Text
+  salaryMin        Float?
+  salaryMax        Float?
+  currency         String    @default("KES")
+  employmentType   String    @default("FullTime")
+  location         String?
+  isRemote         Boolean   @default(false)
+  slots            Int       @default(1)
+  closingDate      DateTime?
+  status           String    @default("Draft")   // Draft | Published | Closed | Archived
+  publishedAt      DateTime?
+  tags             String?   // comma-separated
+  createdBy        String
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  applications JobApplication[]
+  department   Department? @relation(fields: [departmentId], references: [id])
+}
+
+model JobApplication {
+  id              String    @id @default(cuid())
+  jobId           String
+  applicantName   String
+  applicantEmail  String
+  applicantPhone  String?
+  coverLetter     String?   @db.Text
+  resumeText      String?   @db.LongText  // pasted or extracted CV text
+  resumeFile       String?   @db.LongText  // base64 encoded CV file
+  cvFileName       String?               // original CV filename
+  otherDocFile     String?   @db.LongText // base64 encoded supporting doc (compiled)
+  otherDocFileName String?               // original other doc filename
+  education        String?   @db.Text    // JSON: EducationEntry[]
+  workExperience   String?   @db.Text    // JSON: WorkExpEntry[]
+  linkedinUrl     String?
+  portfolioUrl    String?
+  source          String    @default("website")  // website | referral | linkedin | internal
+  expectedSalary  Float?
+  noticePeriod    String?
+  status          String    @default("Applied")  // Applied | Screening | Shortlisted | Interview | Offered | Rejected | Withdrawn
+  aiScore         Float?    // 0-100 AI suitability score
+  aiSummary       String?   @db.Text  // AI assessment text
+  aiInterviewQ    String?   @db.Text  // AI-generated interview questions (JSON)
+  aiScreenedAt    DateTime?
+  interviewDate   DateTime?
+  interviewNotes  String?   @db.Text
+  offerSalary     Float?
+  offerDate       DateTime?
+  rejectionReason String?
+  internalNotes   String?   @db.Text
+  reviewedBy      String?
+  reviewedAt      DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  job    Job                  @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  stages ApplicationStageLog[]
+
+  @@unique([jobId, applicantEmail])
+}
+
+model ApplicationStageLog {
+  id            String   @id @default(cuid())
+  applicationId String
+  fromStage     String
+  toStage       String
+  note          String?  @db.Text
+  changedBy     String
+  changedAt     DateTime @default(now())
+
+  application JobApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+}
+
+// ── Central Inventory Management ──────────────────────────────────────────────
+
+// Supplier / vendor registry (shared across all modules)
+model Supplier {
+  id          String   @id @default(cuid())
+  stationId   String
+  accountId   String?
+  name        String
+  contactName String?
+  phone       String?
+  email       String?
+  address     String?  @db.Text
+  category    String?  // fuel, lpg, auto_parts, general, pharmacy, water, etc.
+  taxPin      String?
+  bankDetails String?  @db.Text
+  paymentTerms String? // Net30, COD, etc.
+  status      String   @default("active")
+  notes       String?  @db.Text
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  purchaseOrders PurchaseOrder[]
+}
+
+// Central product/item registry — covers all modules
+model InventoryItem {
+  id           String   @id @default(cuid())
+  stationId    String
+  accountId    String?
+  category     String   @default("general") // fuel, lpg, water, auto_parts, general, pharmacy, food_bev
+  name         String
+  sku          String?
+  barcode      String?
+  unit         String   @default("units")
+  description  String?  @db.Text
+  currentQty   Float    @default(0)
+  reservedQty  Float    @default(0)
+  reorderLevel Float    @default(0)
+  reorderQty   Float    @default(0)
+  costPrice    Float    @default(0)
+  sellingPrice Float    @default(0)
+  supplierId   String?
+  location     String?  // shelf/bin location in the store
+  expiryDate   DateTime?
+  status       String   @default("active")
+  imageUrl     String?  @db.LongText
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  poItems   PurchaseOrderItem[]
+  grnItems  GoodsReceiptItem[]
+  movements StockMovement[]
+
+  @@unique([name, stationId])
+}
+
+// Purchase Order
+model PurchaseOrder {
+  id           String    @id @default(cuid())
+  stationId    String
+  accountId    String?
+  poNumber     String    @unique
+  supplierId   String?
+  supplierName String?
+  status       String    @default("draft") // draft | sent | partial | received | cancelled
+  orderDate    DateTime  @default(now())
+  expectedDate DateTime?
+  receivedDate DateTime?
+  subtotal     Float     @default(0)
+  taxAmount    Float     @default(0)
+  totalAmount  Float     @default(0)
+  paidAmount   Float     @default(0)
+  paymentStatus String   @default("unpaid") // unpaid | partial | paid
+  notes        String?   @db.Text
+  createdBy    String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  supplier Supplier?          @relation(fields: [supplierId], references: [id])
+  items    PurchaseOrderItem[]
+  receipts GoodsReceipt[]
+}
+
+model PurchaseOrderItem {
+  id          String   @id @default(cuid())
+  poId        String
+  itemId      String?
+  itemName    String
+  category    String   @default("general")
+  unit        String   @default("units")
+  orderedQty  Float
+  receivedQty Float    @default(0)
+  unitCost    Float
+  totalCost   Float
+  notes       String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  po   PurchaseOrder  @relation(fields: [poId], references: [id], onDelete: Cascade)
+  item InventoryItem? @relation(fields: [itemId], references: [id])
+}
+
+// Goods Receipt Note (GRN) — records what was actually received
+model GoodsReceipt {
+  id           String    @id @default(cuid())
+  stationId    String
+  accountId    String?
+  grnNumber    String    @unique
+  poId         String?
+  supplierName String?
+  receiptDate  DateTime  @default(now())
+  status       String    @default("pending") // pending | verified | posted
+  subtotal     Float     @default(0)
+  totalAmount  Float     @default(0)
+  notes        String?   @db.Text
+  receivedBy   String?
+  verifiedBy   String?
+  postedAt     DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  po    PurchaseOrder?   @relation(fields: [poId], references: [id])
+  items GoodsReceiptItem[]
+}
+
+model GoodsReceiptItem {
+  id          String   @id @default(cuid())
+  grnId       String
+  itemId      String?
+  itemName    String
+  category    String   @default("general")
+  unit        String   @default("units")
+  expectedQty Float    @default(0)
+  receivedQty Float
+  unitCost    Float    @default(0)
+  totalCost   Float    @default(0)
+  notes       String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  grn  GoodsReceipt   @relation(fields: [grnId], references: [id], onDelete: Cascade)
+  item InventoryItem? @relation(fields: [itemId], references: [id])
+}
+
+// Generic stock movement ledger (issued, adjusted, transferred, etc.)
+model StockMovement {
+  id          String   @id @default(cuid())
+  stationId   String
+  accountId   String?
+  itemId      String?
+  itemName    String
+  movementType String  // receipt | issue | adjustment | transfer_in | transfer_out | return
+  qty         Float
+  balanceBefore Float  @default(0)
+  balanceAfter  Float  @default(0)
+  reference   String?  // GRN number, PO number, etc.
+  notes       String?  @db.Text
+  createdBy   String?
+  createdAt   DateTime @default(now())
+
+  item InventoryItem? @relation(fields: [itemId], references: [id])
 }

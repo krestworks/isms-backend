@@ -7,9 +7,13 @@ const cookieParser = require("cookie-parser");
 const morgan = require("morgan");
 const { config } = require("./config/env");
 const routes = require("./routes");
+const publicJobRoutes = require("./routes/public");
 const { errorHandler, notFound } = require("./middleware/errorHandler");
 
 const app = express();
+
+// ── Public job board — any-origin CORS, wider body limit (mounted before app-level CORS) ──
+app.use("/api/v1/public", publicJobRoutes);
 
 // ── Security ─────────────────────────────────────────────────────────────────
 app.use(helmet());
@@ -21,7 +25,7 @@ app.use(cors({
 }));
 
 // ── Parsing ───────────────────────────────────────────────────────────────────
-app.use(express.json({ limit: "10kb" }));
+app.use(express.json({ limit: "5mb" }));
 app.use(express.urlencoded({ extended: false }));
 app.use(cookieParser());
 

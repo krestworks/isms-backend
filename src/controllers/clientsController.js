@@ -1,27 +1,16 @@
 "use strict";
 const prisma = require("../config/prisma");
-const { hasPermission } = require("../services/permissionService");
+const { resolveStation, stationScopeWhere } = require("../middleware/station");
 
 const ok  = (res, data, status = 200, meta) => res.status(status).json(meta ? { success: true, data, meta } : { success: true, data });
 const err = (res, msg, status = 500) => res.status(status).json({ success: false, error: msg });
-
-async function resolveStation(req) {
-  const isAdmin = await hasPermission(req.user.sub, "global", "stations.view");
-  if (isAdmin) {
-    const h = req.headers["x-station-id"];
-    return h && h !== "global" ? h : null;
-  }
-  const user = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { homeLocation: true } });
-  return user?.homeLocation ?? null;
-}
 
 // ── Clients ───────────────────────────────────────────────────────────────────
 
 async function listClients(req, res) {
   try {
-    const stationId = await resolveStation(req);
     const { status, type } = req.query;
-    const where = { stationId };
+    const where = await stationScopeWhere(req);
     if (status) where.status = status;
     if (type)   where.type   = type;
     const data = await prisma.client.findMany({ where, orderBy: { name: "asc" } });
@@ -71,9 +60,8 @@ async function deleteClient(req, res) {
 
 async function listCoupons(req, res) {
   try {
-    const stationId = await resolveStation(req);
     const { status, module } = req.query;
-    const where = { stationId };
+    const where = await stationScopeWhere(req);
     if (status) where.status = status;
     if (module) where.module = module;
     const data = await prisma.coupon.findMany({ where, orderBy: { createdAt: "desc" } });
@@ -123,11 +111,10 @@ async function deleteCoupon(req, res) {
 
 async function listOrders(req, res) {
   try {
-    const stationId = await resolveStation(req);
     const { status, module, clientId, page = "1", limit = "50" } = req.query;
     const pageNum  = Math.max(1, parseInt(page,  10) || 1);
     const limitNum = Math.min(200, Math.max(1, parseInt(limit, 10) || 50));
-    const where = { stationId };
+    const where = await stationScopeWhere(req);
     if (status)   where.status   = status;
     if (module)   where.module   = module;
     if (clientId) where.clientId = clientId;

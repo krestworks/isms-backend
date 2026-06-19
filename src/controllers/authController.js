@@ -57,7 +57,7 @@ async function buildUserResponse(user) {
 }
 
 function buildTokenPayload(user) {
-  return { sub: user.id, email: user.email, activeRole: user.activeRole };
+  return { sub: user.id, email: user.email, activeRole: user.activeRole, accountId: user.accountId ?? null };
 }
 
 function hashToken(raw) {
@@ -359,6 +359,53 @@ async function getMe(req, res, next) {
   }
 }
 
+// ── GET /auth/my-account  — branding for the current user's business account ──
+
+async function getMyAccount(req, res, next) {
+  try {
+    const user = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { accountId: true } });
+    if (!user?.accountId) return res.json({ success: true, data: null });
+    const account = await prisma.account.findUnique({
+      where: { id: user.accountId },
+      select: { id: true, name: true, logo: true, tagline: true, website: true, address: true, country: true, contactEmail: true, contactPhone: true, status: true },
+    });
+    res.json({ success: true, data: account });
+  } catch (err) { next(err); }
+}
+
+// ── PUT /auth/my-account  — Admin updates their own account branding ──────────
+
+async function updateMyAccount(req, res, next) {
+  try {
+    const user = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { accountId: true } });
+    if (!user?.accountId) return res.status(403).json({ success: false, message: "Not associated with a business account" });
+
+    const { name, logo, tagline, website, address, country, contactEmail, contactPhone } = req.body;
+
+    // Guard logo size (~2MB base64 limit)
+    if (logo && logo.length > 2_500_000) {
+      return res.status(422).json({ success: false, message: "Logo file too large. Maximum 1.5 MB." });
+    }
+
+    const updated = await prisma.account.update({
+      where: { id: user.accountId },
+      data: {
+        name:         name         !== undefined ? (name || undefined)         : undefined,
+        logo:         logo         !== undefined ? logo                        : undefined,
+        tagline:      tagline      !== undefined ? (tagline || null)           : undefined,
+        website:      website      !== undefined ? (website || null)           : undefined,
+        address:      address      !== undefined ? (address || null)           : undefined,
+        country:      country      !== undefined ? (country || null)           : undefined,
+        contactEmail: contactEmail !== undefined ? (contactEmail || null)      : undefined,
+        contactPhone: contactPhone !== undefined ? (contactPhone || null)      : undefined,
+      },
+      select: { id: true, name: true, logo: true, tagline: true, website: true, address: true, country: true, contactEmail: true, contactPhone: true, status: true },
+    });
+
+    res.json({ success: true, message: "Business profile updated", data: updated });
+  } catch (err) { next(err); }
+}
+
 async function updateProfile(req, res, next) {
   try {
     const { name, phone } = req.body;
@@ -589,6 +636,8 @@ module.exports = {
   logout,
   refresh,
   getMe,
+  getMyAccount,
+  updateMyAccount,
   updateProfile,
   changePassword,
   requestPasswordReset,

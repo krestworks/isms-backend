@@ -1,17 +1,17 @@
 "use strict";
 const prisma = require("../config/prisma");
-const { resolveStation, canAccessStation } = require("../middleware/station");
+const { resolveStation, canAccessStation, stationScopeWhere } = require("../middleware/station");
 
 async function listDocuments(req, res, next) {
   try {
-    const stationId = await resolveStation(req);
     const { employeeId, type, status, caseId } = req.query;
 
     const where = {};
     if (employeeId) {
       where.employeeId = employeeId;
-    } else if (stationId) {
-      where.employee = { stationId };
+    } else {
+      const scopeWhere = await stationScopeWhere(req);
+      if (Object.keys(scopeWhere).length > 0) where.employee = scopeWhere;
     }
     if (type)   where.type   = type;
     if (status) where.status = status;
