@@ -7,8 +7,6 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-// ── Business Account (tenant managed by SuperAdmin) ──────────────────────────
-
 model Account {
   id           String   @id @default(cuid())
   name         String
