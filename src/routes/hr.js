@@ -72,9 +72,11 @@ router.put("/setup/stations/:stationId/modules", requirePermission("stations.mod
 router.get   ("/employees",                      requirePermission("hr.staff.view"),    employees.listEmployees);
 router.post  ("/employees",                      requirePermission("hr.staff.create"),  onboardEmployeeRules, validate, employees.createEmployee);
 router.get   ("/employees/needs-invite",         requirePermission("hr.staff.view"),    employees.listNeedsInvite);
-router.get   ("/employees/:id",                  requirePermission("hr.staff.view"),    employees.getEmployee);
+router.get   ("/employees/:id",                  requirePermission("hr.staff.view"),      employees.getEmployee);
 router.put   ("/employees/:id",                  requirePermission("hr.staff.edit"),      employees.updateEmployee);
 router.post  ("/employees/:id/terminate",        requirePermission("hr.staff.terminate"), employees.terminateEmployee);
+router.post  ("/employees/:id/reactivate",       requirePermission("hr.staff.terminate"), employees.reactivateEmployee);
+router.delete("/employees/:id",                  requirePermission("hr.staff.terminate"), employees.deleteEmployee);
 
 // Documents
 router.get   ("/documents",         requirePermission("hr.staff.view"),   documents.listDocuments);
@@ -145,12 +147,15 @@ router.get("/banks/:code/branches",   payroll.getBankBranches);
 
 // ── Payroll ───────────────────────────────────────────────────────────────────
 
-router.get   ("/payroll/settings",  requirePermission("hr.payroll.view"),    payroll.getPayrollSettings);
-router.put   ("/payroll/settings",  requirePermission("hr.payroll.process"), payroll.savePayrollSettings);
-router.get   ("/payroll",           requirePermission("hr.payroll.view"),    payroll.listPayrolls);
-router.post  ("/payroll",           requirePermission("hr.payroll.process"), payroll.createPayroll);
-router.put   ("/payroll/:id",       requirePermission("hr.payroll.process"), payroll.updatePayroll);
-router.delete("/payroll/:id",       requirePermission("hr.payroll.process"), payroll.deletePayroll);
+router.get   ("/payroll/settings",     requirePermission("hr.payroll.view"),    payroll.getPayrollSettings);
+router.put   ("/payroll/settings",     requirePermission("hr.payroll.process"), payroll.savePayrollSettings);
+router.post  ("/payroll/run",          requirePermission("hr.payroll.process"), payroll.bulkRunPayroll);
+router.put   ("/payroll/bulk-status",  requirePermission("hr.payroll.process"), payroll.bulkUpdateStatus);
+router.get   ("/payroll",                        requirePermission("hr.payroll.view"),    payroll.listPayrolls);
+router.post  ("/payroll",                        requirePermission("hr.payroll.process"), payroll.createPayroll);
+router.post  ("/payroll/:id/send-payslip",       requirePermission("hr.payroll.view"),    payroll.sendPayslip);
+router.put   ("/payroll/:id",                    requirePermission("hr.payroll.process"), payroll.updatePayroll);
+router.delete("/payroll/:id",                    requirePermission("hr.payroll.process"), payroll.deletePayroll);
 
 // ── Performance Tasks ─────────────────────────────────────────────────────────
 

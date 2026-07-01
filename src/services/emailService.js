@@ -35,7 +35,7 @@ async function sendInviteEmail(to, name, token, role = "user") {
   const link = `${config.frontendUrl}/activate?token=${token}`;
   const from = config.smtp.from || "ISMS Platform <noreply@isms.co.ke>";
 
-  if (config.isDev && !config.smtp.host) {
+  if (!config.smtp.host) {
     console.log(`[EMAIL DEV] ─────────────────────────────────────`);
     console.log(`[EMAIL DEV]  To:      ${to}`);
     console.log(`[EMAIL DEV]  Subject: You've been invited to ISMS`);
@@ -79,7 +79,7 @@ async function sendInviteEmail(to, name, token, role = "user") {
 async function sendPasswordResetEmail(to, name, otp) {
   const from = config.smtp.from || "ISMS Platform <noreply@isms.co.ke>";
 
-  if (config.isDev && !config.smtp.host) {
+  if (!config.smtp.host) {
     console.log(`[EMAIL DEV]  OTP for ${to}: ${otp}`);
     return { sent: false, dev: true, otp, to };
   }
@@ -148,4 +148,58 @@ function escHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-module.exports = { sendInviteEmail, sendPasswordResetEmail };
+/**
+ * Send a payslip to an employee by email.
+ * @param {object} params - { to, name, month, payslipHtml, companyName }
+ */
+async function sendPayslipEmail({ to, name, month, payslipHtml, companyName = "ISMS" }) {
+  const from = config.smtp.from || `${companyName} Payroll <noreply@isms.co.ke>`;
+
+  if (!config.smtp.host) {
+    console.log(`[EMAIL DEV] Payslip for ${to} — month: ${month}`);
+    return { sent: false, dev: true, to };
+  }
+
+  const transport = getTransporter();
+  if (!transport) return { sent: false, reason: "smtp_not_configured" };
+
+  const html = `<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  body { font-family:Arial,sans-serif; background:#f4f4f5; margin:0; padding:24px; }
+  .card { max-width:600px; margin:0 auto; background:#fff; border-radius:8px; overflow:hidden; box-shadow:0 2px 8px rgba(0,0,0,.08); }
+  .header { background:#1e3a5f; padding:20px 28px; color:#fff; }
+  .body { padding:28px; }
+  table { width:100%; border-collapse:collapse; margin:12px 0; }
+  th,td { padding:7px 10px; border:1px solid #ddd; text-align:left; font-size:13px; }
+  th { background:#f0f0f0; font-weight:600; }
+  .net { background:#eef2ff; font-weight:700; font-size:15px; }
+</style></head>
+<body><div class="card">
+  <div class="header"><h2 style="margin:0;font-size:18px">${escHtml(companyName)} — Payslip</h2><p style="margin:4px 0 0;opacity:.8">${escHtml(month)}</p></div>
+  <div class="body">
+    <p>Hi <strong>${escHtml(name)}</strong>,</p>
+    <p>Please find your payslip for <strong>${escHtml(month)}</strong> below.</p>
+    ${payslipHtml}
+    <p style="font-size:12px;color:#9ca3af;margin-top:24px;border-top:1px solid #e5e7eb;padding-top:16px">
+      This is an automated email. Do not reply to this message.
+    </p>
+  </div>
+</div></body></html>`;
+
+  try {
+    const info = await transport.sendMail({
+      from,
+      to,
+      subject: `Your ${companyName} Payslip — ${month}`,
+      html,
+      text: `Hi ${name},\n\nYour payslip for ${month} is available. Please log in to the ISMS portal to view it.\n\n${companyName}`,
+    });
+    return { sent: true, messageId: info.messageId };
+  } catch (err) {
+    console.error("[EMAIL] Failed to send payslip to", to, "—", err.message);
+    return { sent: false, reason: err.message };
+  }
+}
+
+module.exports = { sendInviteEmail, sendPasswordResetEmail, sendPayslipEmail };

@@ -108,7 +108,7 @@ const onboardEmployeeRules = [
     .withMessage("contractType must be one of: Permanent, Fixed-Term, Casual"),
   body("gender").optional().isIn(["Male", "Female", "Other"])
     .withMessage("gender must be one of: Male, Female, Other"),
-  body("email").optional().isEmail().normalizeEmail().withMessage("email must be a valid email address"),
+  body("email").optional({ checkFalsy: true }).isEmail().normalizeEmail().withMessage("email must be a valid email address"),
   body("basicSalary").optional().isFloat({ min: 0 }).withMessage("basicSalary must be a positive number"),
 ];
 

@@ -154,6 +154,22 @@ exports.createSale = async (req, res) => {
     const { date, customer, litres, pricePerLitre, discount = 0, paymentMethod = "Cash", paymentStatus = "paid", attendant } = req.body;
     if (!date || litres == null || pricePerLitre == null) return res.status(400).json({ success: false, message: "date, litres, pricePerLitre required" });
     const l = +litres; const p = +pricePerLitre; const d = +discount;
+
+    // Stock validation: available = total net production minus total non-voided sales
+    const [prodAgg, salesAgg] = await Promise.all([
+      prisma.waterProduction.aggregate({ where: { stationId }, _sum: { netOutput: true } }),
+      prisma.waterSale.aggregate({ where: { stationId, paymentStatus: { not: "voided" } }, _sum: { litres: true } }),
+    ]);
+    const totalProduced = prodAgg._sum.netOutput ?? 0;
+    const totalSold     = salesAgg._sum.litres   ?? 0;
+    const available     = totalProduced - totalSold;
+    if (available < l) {
+      return res.status(422).json({
+        success: false,
+        message: `Insufficient water stock: ${available.toFixed(0)}L available, ${l}L requested. Log production first.`,
+      });
+    }
+
     const data = await prisma.waterSale.create({
       data: { stationId, date: toISO(date), receiptNo: receiptNo(), customer, litres: l, pricePerLitre: p,
         discount: d, totalAmount: l * p - d, paymentMethod, paymentStatus, attendant }
@@ -363,15 +379,18 @@ exports.getSummary = async (req, res) => {
     if (!stationId) return res.status(400).json({ success: false, message: "No station context" });
     const todayStart = new Date(); todayStart.setUTCHours(0, 0, 0, 0);
     const todayEnd   = new Date(); todayEnd.setUTCHours(23, 59, 59, 999);
-    const [sales, production, equipment] = await Promise.all([
+    const [sales, production, equipment, prodAgg, salesAgg] = await Promise.all([
       prisma.waterSale.findMany({ where: { stationId, date: { gte: todayStart, lte: todayEnd }, paymentStatus: { not: "voided" } } }),
       prisma.waterProduction.findMany({ where: { stationId, date: { gte: todayStart, lte: todayEnd } } }),
       prisma.waterEquipment.findMany({ where: { stationId } }),
+      prisma.waterProduction.aggregate({ where: { stationId }, _sum: { netOutput: true } }),
+      prisma.waterSale.aggregate({ where: { stationId, paymentStatus: { not: "voided" } }, _sum: { litres: true } }),
     ]);
     const todayRevenue = sales.reduce((s, r) => s + r.totalAmount, 0);
     const todayLitresSold = sales.reduce((s, r) => s + r.litres, 0);
     const todayProduced = production.reduce((s, r) => s + r.netOutput, 0);
     const maintenanceEquipment = equipment.filter(e => e.status === "maintenance").length;
-    res.json({ success: true, data: { todayRevenue, todayLitresSold, todayProduced, totalEquipment: equipment.length, maintenanceEquipment } });
+    const availableWater = (prodAgg._sum.netOutput ?? 0) - (salesAgg._sum.litres ?? 0);
+    res.json({ success: true, data: { todayRevenue, todayLitresSold, todayProduced, totalEquipment: equipment.length, maintenanceEquipment, availableWater } });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };

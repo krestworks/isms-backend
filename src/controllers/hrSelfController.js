@@ -370,6 +370,7 @@ async function getMyPayroll(req, res, next) {
     const [records, total] = await prisma.$transaction([
       prisma.payroll.findMany({
         where,
+        include: { employee: { select: { id: true, kraPin: true } } },
         orderBy: { month: "desc" },
         skip: (pageNum - 1) * limitNum,
         take: limitNum,

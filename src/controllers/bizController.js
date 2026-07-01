@@ -336,6 +336,16 @@ async function createSale(req, res) {
     const { items, businessId, discount = 0, paymentMethod = "Cash", amountPaid, cashier, tableId, tableNo, notes } = req.body;
     if (!businessId || !items?.length) return err(res, "businessId and items required", 400);
 
+    // Stock validation: check every product item has sufficient stock before committing
+    for (const item of items) {
+      if (!item.productId) continue;
+      const product = await prisma.bizProduct.findUnique({ where: { id: item.productId } });
+      if (!product) return err(res, `Product not found: ${item.name || item.productId}`, 404);
+      if (product.stockQty < item.qty) {
+        return err(res, `"${product.name}" is out of stock — ${product.stockQty} available, ${item.qty} requested`, 422);
+      }
+    }
+
     const business = await prisma.bizBusiness.findUnique({ where: { id: businessId } });
     const taxRate  = business?.taxRate ?? 0;
 

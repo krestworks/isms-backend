@@ -34,6 +34,7 @@ async function buildEmployeeSummary(emp) {
     paymentMethod: emp.paymentMethod,
     salaryGrade: emp.salaryGrade,
     basicSalary: emp.basicSalary,
+    workModules: emp.workModules ? JSON.parse(emp.workModules) : null,
     status: emp.status,
     terminatedAt: emp.terminatedAt,
     terminationNote: emp.terminationNote,
@@ -58,20 +59,27 @@ const EMPLOYEE_INCLUDE = {
 async function listEmployees(req, res, next) {
   try {
     const stationId = await resolveStation(req);
-    const { status, departmentId, page = "1", limit = "25" } = req.query;
+    const { status, departmentId, module: moduleFilter, page = "1", limit = "25" } = req.query;
     const pageNum  = Math.max(1, parseInt(page, 10) || 1);
-    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 25));
+    const limitNum = Math.min(500, Math.max(1, parseInt(limit, 10) || 25));
 
     const where = {};
     if (status)       where.status       = status;
     if (departmentId) where.departmentId = departmentId;
+    if (moduleFilter) where.workModules  = { contains: moduleFilter };
 
     if (stationId) {
       where.stationId = stationId;
     } else if (req.user.accountId) {
-      // Admin viewing all stations — still scope to their account's stations only
       const accountStationIds = await getAccountStationIds(req.user.accountId);
-      if (accountStationIds) where.stationId = { in: accountStationIds };
+      if (accountStationIds && accountStationIds.length > 0) {
+        // Include station employees + employees with no station assigned yet
+        where.OR = [
+          { stationId: { in: accountStationIds } },
+          { stationId: null },
+        ];
+      }
+      // If account has no stations, show any null-station employees (still belong to account)
     }
 
     const [employees, total] = await prisma.$transaction([
@@ -107,6 +115,7 @@ async function createEmployee(req, res, next) {
       emergencyContact, bankDetails,
       kraPin, shaNo, nssfNo, paymentMethod,
       salaryGrade, basicSalary,
+      workModules,
     } = req.body;
 
     // Resolve station: admins use x-station-id header; others use homeLocation.
@@ -207,6 +216,7 @@ async function createEmployee(req, res, next) {
         paymentMethod: paymentMethod || null,
         salaryGrade: salaryGrade || null,
         basicSalary: basicSalary ? parseFloat(basicSalary) : null,
+        workModules: Array.isArray(workModules) ? JSON.stringify(workModules) : (workModules || null),
         status: "Active",
       },
       include: EMPLOYEE_INCLUDE,
@@ -320,6 +330,7 @@ async function updateEmployee(req, res, next) {
       emergencyContact, bankDetails,
       kraPin, shaNo, nssfNo, paymentMethod,
       salaryGrade, basicSalary,
+      workModules,
       // stationId intentionally not accepted — use the admin transfer endpoint
     } = req.body;
 
@@ -358,6 +369,7 @@ async function updateEmployee(req, res, next) {
         paymentMethod:   paymentMethod  !== undefined ? (paymentMethod || null) : undefined,
         salaryGrade:     salaryGrade    !== undefined ? (salaryGrade    || null) : undefined,
         basicSalary:     basicSalary    !== undefined ? (basicSalary ? parseFloat(basicSalary) : null) : undefined,
+        workModules:     workModules    !== undefined ? (Array.isArray(workModules) ? JSON.stringify(workModules) : (workModules || null)) : undefined,
       },
       include: EMPLOYEE_INCLUDE,
     });
@@ -387,21 +399,68 @@ async function terminateEmployee(req, res, next) {
 
     const terminationDate = terminatedAt ? new Date(terminatedAt) : new Date();
 
-    await prisma.$transaction([
+    const ops = [
       prisma.employee.update({
         where: { id },
         data: { status: "Terminated", terminatedAt: terminationDate, terminationNote: note || null },
       }),
-      prisma.user.update({
-        where: { id: emp.userId },
-        data: { status: "Inactive" },
-      }),
-    ]);
+    ];
+    if (emp.userId) {
+      ops.push(prisma.user.update({ where: { id: emp.userId }, data: { status: "Inactive" } }));
+    }
+    await prisma.$transaction(ops);
 
     res.json({ success: true, message: "Employee terminated", data: { id, terminatedAt: terminationDate } });
   } catch (err) {
     next(err);
   }
+}
+
+// ── POST /hr/employees/:id/reactivate ────────────────────────────────────────
+
+async function reactivateEmployee(req, res, next) {
+  try {
+    const { id } = req.params;
+    const emp = await prisma.employee.findUnique({ where: { id }, include: { user: true } });
+    if (!emp) return res.status(404).json({ success: false, message: "Employee not found" });
+    if (emp.status !== "Terminated") {
+      return res.status(409).json({ success: false, message: "Employee is not terminated" });
+    }
+    if (!await canAccessStation(req, emp.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
+
+    const ops = [
+      prisma.employee.update({
+        where: { id },
+        data: { status: "Active", terminatedAt: null, terminationNote: null },
+      }),
+    ];
+    if (emp.userId) {
+      ops.push(prisma.user.update({ where: { id: emp.userId }, data: { status: "Active" } }));
+    }
+    await prisma.$transaction(ops);
+
+    res.json({ success: true, message: "Employee reactivated", data: { id, status: "Active" } });
+  } catch (err) { next(err); }
+}
+
+// ── DELETE /hr/employees/:id ──────────────────────────────────────────────────
+
+async function deleteEmployee(req, res, next) {
+  try {
+    const { id } = req.params;
+    const emp = await prisma.employee.findUnique({ where: { id } });
+    if (!emp) return res.status(404).json({ success: false, message: "Employee not found" });
+    if (emp.status !== "Terminated") {
+      return res.status(409).json({ success: false, message: "Only terminated employees can be deleted. Terminate first." });
+    }
+    if (!await canAccessStation(req, emp.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
+    await prisma.employee.delete({ where: { id } });
+    res.json({ success: true, data: { id }, message: "Employee record permanently deleted" });
+  } catch (err) { next(err); }
 }
 
 // ── GET /hr/disciplinary (station-level) ──────────────────────────────────────
@@ -535,6 +594,8 @@ module.exports = {
   getEmployee,
   updateEmployee,
   terminateEmployee,
+  reactivateEmployee,
+  deleteEmployee,
   listNeedsInvite,
   listAllDisciplinaryRecords,
   listDisciplinaryRecords,

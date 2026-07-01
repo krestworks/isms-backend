@@ -228,7 +228,66 @@ async function purgeStation(req, res, next) {
   }
 }
 
+// ── GET /stations/:id/modules ─────────────────────────────────────────────────
+
+const ALL_MODULES = ["hr", "fuel", "lpg", "water", "carwash", "auto", "pos", "finance", "compliance"];
+
+async function getStationModules(req, res, next) {
+  try {
+    const { id } = req.params;
+    // Non-admins may only access their own home station's modules
+    const canViewAll = await hasPermission(req.user.sub, "global", "stations.view");
+    if (!canViewAll) {
+      const user = await prisma.user.findUnique({
+        where: { id: req.user.sub },
+        select: { homeLocation: true },
+      });
+      if (user?.homeLocation !== id) {
+        return res.status(403).json({ success: false, message: "Access denied" });
+      }
+    }
+    // Seed any missing module rows on first fetch
+    const existing = await prisma.stationModule.findMany({ where: { stationId: id } });
+    const existingSet = new Set(existing.map(m => m.module));
+    const missing = ALL_MODULES.filter(m => !existingSet.has(m));
+    if (missing.length > 0) {
+      await prisma.stationModule.createMany({
+        data: missing.map(m => ({ stationId: id, module: m, isEnabled: m === "hr" })),
+        skipDuplicates: true,
+      });
+    }
+    const all = await prisma.stationModule.findMany({
+      where: { stationId: id },
+      orderBy: { module: "asc" },
+    });
+    res.json({ success: true, data: all });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// ── PUT /stations/:id/modules/:module ─────────────────────────────────────────
+
+async function updateStationModule(req, res, next) {
+  try {
+    const { id, module } = req.params;
+    const { isEnabled } = req.body;
+    if (!ALL_MODULES.includes(module)) {
+      return res.status(422).json({ success: false, message: "Invalid module name" });
+    }
+    const mod = await prisma.stationModule.upsert({
+      where: { stationId_module: { stationId: id, module } },
+      update: { isEnabled: !!isEnabled },
+      create: { stationId: id, module, isEnabled: !!isEnabled },
+    });
+    res.json({ success: true, data: mod });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   listStations, createStation, getStation, updateStation,
   deleteStation, restoreStation, purgeStation,
+  getStationModules, updateStationModule,
 };

@@ -2,11 +2,14 @@
 const prisma = require("../config/prisma");
 const { resolveStation, canAccessStation, stationScopeWhere } = require("../middleware/station");
 const { KE_BANK_BRANCHES } = require("../data/keBankBranches");
+const { sendPayslipEmail }   = require("../services/emailService");
+const { getAccountStationIds } = require("../middleware/station");
 
 const EMPLOYEE_SELECT = {
   id: true,
   employeeNumber: true,
   stationId: true,
+  kraPin: true,
   user: { select: { id: true, name: true } },
   department: { select: { id: true, name: true } },
   jobTitle: { select: { id: true, title: true } },
@@ -200,6 +203,255 @@ async function savePayrollSettings(req, res, next) {
   } catch (err) { next(err); }
 }
 
+// ── Kenya statutory calculations (server-side) ────────────────────────────────
+
+function _sha(g)  { return Math.round(g * 0.0275); }
+function _nssf(g) {
+  const t1 = Math.min(g, 6000) * 0.06;
+  const t2 = Math.max(0, Math.min(g, 18000) - 6000) * 0.06;
+  return Math.round(t1 + t2);
+}
+function _paye(g, nssf) {
+  const t = g - nssf;
+  let p = 0;
+  if (t <= 24000)       p = t * 0.10;
+  else if (t <= 32333)  p = 2400   + (t - 24000)  * 0.25;
+  else if (t <= 500000) p = 4483   + (t - 32333)  * 0.30;
+  else if (t <= 800000) p = 144642 + (t - 500000) * 0.325;
+  else                   p = 242142 + (t - 800000) * 0.35;
+  return Math.max(0, Math.round(p - 2400));
+}
+
+// ── POST /hr/payroll/run ──────────────────────────────────────────────────────
+
+async function bulkRunPayroll(req, res, next) {
+  try {
+    const {
+      month, dryRun = true,
+      stationIds   = [], departmentIds = [], employeeIds = [],
+      includeAttendance = false, includeLeave = false,
+    } = req.body;
+
+    if (!month || !/^\d{4}-\d{2}$/.test(month)) {
+      return res.status(422).json({ success: false, message: "month is required (YYYY-MM)" });
+    }
+
+    const scopeWhere  = await stationScopeWhere(req);
+    const accountId   = req.user?.accountId ?? null;
+
+    // Build employee station filter — also include employees with no station assigned
+    let stationFilter = {};
+    if (scopeWhere.stationId && typeof scopeWhere.stationId === "string") {
+      stationFilter = { stationId: scopeWhere.stationId };
+    } else if (scopeWhere.stationId?.in) {
+      stationFilter = { OR: [{ stationId: { in: scopeWhere.stationId.in } }, { stationId: null }] };
+    } else if (accountId) {
+      const ids = await getAccountStationIds(accountId);
+      if (ids && ids.length > 0) {
+        stationFilter = { OR: [{ stationId: { in: ids } }, { stationId: null }] };
+      }
+    }
+    // SuperAdmin: no station filter
+
+    const empWhere = { ...stationFilter, status: "Active" };
+
+    // Layer user-selected scope on top of auth scope
+    if (stationIds.length > 0) {
+      if (typeof stationFilter.stationId === "string") {
+        if (!stationIds.includes(stationFilter.stationId)) {
+          return res.json({ success: true, data: [], meta: { total: 0, toCreate: 0, toSkip: 0, noSalary: 0 } });
+        }
+      } else {
+        empWhere.stationId = { in: stationIds };
+        delete empWhere.OR;
+      }
+    }
+    if (departmentIds.length > 0) empWhere.departmentId = { in: departmentIds };
+    if (employeeIds.length > 0)   empWhere.id            = { in: employeeIds };
+
+    const employees = await prisma.employee.findMany({
+      where: empWhere,
+      include: {
+        user:       { select: { id: true, name: true, email: true } },
+        department: { select: { id: true, name: true } },
+        jobTitle:   { select: { id: true, title: true } },
+      },
+      orderBy: [{ stationId: "asc" }, { employeeNumber: "asc" }],
+    });
+
+    if (!employees.length) {
+      return res.status(422).json({ success: false, message: "No active employees found for selected scope" });
+    }
+
+    const empIds = employees.map(e => e.id);
+
+    const existingRecs = await prisma.payroll.findMany({
+      where: { month, employeeId: { in: empIds } },
+      select: { employeeId: true },
+    });
+    const existingSet = new Set(existingRecs.map(r => r.employeeId));
+
+    // Attendance: count absent days
+    const attendanceMap = {};
+    if (includeAttendance) {
+      const [y, m] = month.split("-").map(Number);
+      const recs = await prisma.attendance.findMany({
+        where: { employeeId: { in: empIds }, date: { gte: new Date(y, m - 1, 1), lte: new Date(y, m, 0) } },
+        select: { employeeId: true, status: true },
+      });
+      for (const r of recs) {
+        if (!attendanceMap[r.employeeId]) attendanceMap[r.employeeId] = { absent: 0 };
+        if (r.status === "Absent") attendanceMap[r.employeeId].absent++;
+      }
+    }
+
+    // Leave: count unpaid leave days
+    const leaveMap = {};
+    if (includeLeave) {
+      const [y, m] = month.split("-").map(Number);
+      try {
+        const leaves = await prisma.leaveRequest.findMany({
+          where: {
+            employeeId: { in: empIds }, status: "Approved",
+            startDate: { lte: new Date(y, m, 0) }, endDate: { gte: new Date(y, m - 1, 1) },
+          },
+          include: { leaveType: { select: { isPaid: true } } },
+        });
+        for (const l of leaves) {
+          if (l.leaveType?.isPaid === false && (l.days ?? 0) > 0) {
+            if (!leaveMap[l.employeeId]) leaveMap[l.employeeId] = { unpaidDays: 0 };
+            leaveMap[l.employeeId].unpaidDays += l.days;
+          }
+        }
+      } catch { /* isPaid field may not exist in all schema versions */ }
+    }
+
+    const WORK_DAYS = 22;
+    const results = employees.map(emp => {
+      const rawBasic        = parseFloat(emp.basicSalary) || 0;
+      const absentDays      = attendanceMap[emp.id]?.absent   ?? 0;
+      const unpaidLeaveDays = leaveMap[emp.id]?.unpaidDays    ?? 0;
+      const absenceDeduction = rawBasic > 0
+        ? Math.round((rawBasic / WORK_DAYS) * (absentDays + unpaidLeaveDays))
+        : 0;
+      const basic  = Math.max(0, rawBasic - absenceDeduction);
+      const sha    = _sha(basic);
+      const nssf   = _nssf(basic);
+      const paye   = _paye(basic, nssf);
+      const totDed = sha + nssf + paye;
+      return {
+        employeeId: emp.id,
+        employeeNumber: emp.employeeNumber ?? "—",
+        name:       emp.user?.name    ?? "—",
+        department: emp.department?.name ?? "—",
+        jobTitle:   emp.jobTitle?.title  ?? "—",
+        stationId:  emp.stationId,
+        month,
+        basicSalary: basic, houseAllowance: 0, transportAllowance: 0, overtimePay: 0,
+        grossPay: basic, nhif: sha, nssf, paye, otherDeductions: 0,
+        totalDeductions: totDed, netPay: Math.max(0, basic - totDed),
+        absenceDeduction, absentDays, unpaidLeaveDays,
+        noSalary: rawBasic === 0,
+        willSkip:  existingSet.has(emp.id),
+      };
+    });
+
+    if (dryRun) {
+      return res.json({
+        success: true, data: results,
+        meta: {
+          total:    results.length,
+          toCreate: results.filter(r => !r.willSkip && !r.noSalary).length,
+          toSkip:   results.filter(r => r.willSkip).length,
+          noSalary: results.filter(r => r.noSalary && !r.willSkip).length,
+        },
+      });
+    }
+
+    // Batch create — 100 at a time to avoid timeout on large sets
+    const toCreate = results.filter(r => !r.willSkip && !r.noSalary);
+    const BATCH    = 100;
+    let created = 0, failed = 0;
+    for (let i = 0; i < toCreate.length; i += BATCH) {
+      const settled = await Promise.allSettled(
+        toCreate.slice(i, i + BATCH).map(r =>
+          prisma.payroll.create({
+            data: {
+              stationId: r.stationId, employeeId: r.employeeId, month: r.month,
+              basicSalary: r.basicSalary, houseAllowance: 0, transportAllowance: 0, overtimePay: 0,
+              grossPay: r.grossPay, nhif: r.nhif, nssf: r.nssf, paye: r.paye, otherDeductions: 0,
+              totalDeductions: r.totalDeductions, netPay: r.netPay, status: "pending",
+            },
+          })
+        )
+      );
+      for (const s of settled) s.status === "fulfilled" ? created++ : failed++;
+    }
+
+    const skippedExisting = results.filter(r => r.willSkip).length;
+    res.json({
+      success: true,
+      data: { created, skipped: skippedExisting, failed },
+      message: `Payroll run complete: ${created} records created, ${skippedExisting} skipped (already exist)${failed ? `, ${failed} errors` : ""}`,
+    });
+  } catch (err) { next(err); }
+}
+
+// ── PUT /hr/payroll/bulk-status ───────────────────────────────────────────────
+
+async function bulkUpdateStatus(req, res, next) {
+  try {
+    const { month, status, payDate, ids, stationIds = [], departmentIds = [] } = req.body;
+    const VALID = ["pending", "processing", "paid"];
+    if (!VALID.includes(status)) {
+      return res.status(422).json({ success: false, message: "status must be pending, processing, or paid" });
+    }
+    if (!month && (!ids || !ids.length)) {
+      return res.status(422).json({ success: false, message: "month or ids is required" });
+    }
+
+    const scopeWhere = await stationScopeWhere(req);
+    const where = { ...scopeWhere };
+
+    if (ids && ids.length) {
+      where.id = { in: ids };
+    } else {
+      where.month = month;
+      if (stationIds.length > 0) {
+        if (typeof where.stationId === "string") {
+          if (!stationIds.includes(where.stationId)) {
+            return res.json({ success: true, data: { updated: 0 }, message: "0 records updated (out of scope)" });
+          }
+        } else {
+          where.stationId = { in: stationIds };
+        }
+      }
+      if (departmentIds.length > 0) {
+        // updateMany can't filter by relation — resolve employee IDs first
+        const emps = await prisma.employee.findMany({
+          where: { departmentId: { in: departmentIds } },
+          select: { id: true },
+        });
+        where.employeeId = { in: emps.map(e => e.id) };
+      }
+    }
+
+    const result = await prisma.payroll.updateMany({
+      where,
+      data: {
+        status,
+        ...(payDate ? { payDate: new Date(payDate) } : {}),
+      },
+    });
+
+    res.json({
+      success: true,
+      data: { updated: result.count },
+      message: `${result.count} payroll record(s) updated to "${status}"`,
+    });
+  } catch (err) { next(err); }
+}
+
 // ── GET /hr/banks ─────────────────────────────────────────────────────────────
 
 const KE_BANKS = [
@@ -247,4 +499,87 @@ function getBankBranches(req, res) {
   res.json({ success: true, data: branches });
 }
 
-module.exports = { listPayrolls, createPayroll, updatePayroll, deletePayroll, getPayrollSettings, savePayrollSettings, getBanks, getBankBranches };
+// ── POST /hr/payroll/:id/send-payslip ────────────────────────────────────────
+
+async function sendPayslip(req, res, next) {
+  try {
+    const { id } = req.params;
+    const rec = await prisma.payroll.findUnique({
+      where: { id },
+      include: {
+        employee: {
+          select: {
+            id: true, employeeNumber: true, kraPin: true,
+            user:       { select: { name: true, email: true } },
+            department: { select: { name: true } },
+            jobTitle:   { select: { title: true } },
+          },
+        },
+      },
+    });
+    if (!rec) return res.status(404).json({ success: false, message: "Payroll record not found" });
+    if (!await canAccessStation(req, rec.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
+
+    const emp  = rec.employee;
+    const name = emp?.user?.name  || "Employee";
+    const to   = emp?.user?.email || null;
+    if (!to) return res.status(422).json({ success: false, message: "Employee has no email address" });
+
+    const fmt = (n) => Number(n || 0).toLocaleString("en-KE", { minimumFractionDigits: 2 });
+
+    // Fetch payroll settings to get employer KRA PIN
+    let employerKraPin = "";
+    try {
+      const rawStation = rec.stationId || "_global_";
+      const cfg = await prisma.stationConfig.findFirst({
+        where: { OR: [{ stationId: rawStation, section: "payroll" }, { stationId: "_global_", section: "payroll" }] },
+        orderBy: { stationId: "desc" }, // prefer station-specific over global
+      });
+      if (cfg) {
+        const settings = JSON.parse(cfg.data || "{}");
+        employerKraPin = settings.employerKraPin || "";
+      }
+    } catch { /* payroll settings optional */ }
+
+    const payslipHtml = `
+<table>
+  <tr><th>Employee</th><td>${_esc(name)}</td><th>Emp #</th><td>${_esc(emp.employeeNumber || "—")}</td></tr>
+  <tr><th>Department</th><td>${_esc(emp.department?.name || "—")}</td><th>Job Title</th><td>${_esc(emp.jobTitle?.title || "—")}</td></tr>
+  <tr><th>Employee KRA PIN</th><td>${_esc(emp.kraPin || "—")}</td><th>Employer KRA PIN</th><td>${_esc(employerKraPin || "—")}</td></tr>
+  <tr><th>Month</th><td>${_esc(rec.month)}</td><th>Status</th><td>${_esc(rec.status)}</td></tr>
+</table>
+<table>
+  <tr><th colspan="2">Earnings</th><th colspan="2">Deductions</th></tr>
+  <tr><td>Basic Salary</td><td>KES ${fmt(rec.basicSalary)}</td><td>SHA</td><td>KES ${fmt(rec.nhif)}</td></tr>
+  <tr><td>House Allowance</td><td>KES ${fmt(rec.houseAllowance)}</td><td>NSSF</td><td>KES ${fmt(rec.nssf)}</td></tr>
+  <tr><td>Transport Allowance</td><td>KES ${fmt(rec.transportAllowance)}</td><td>PAYE</td><td>KES ${fmt(rec.paye)}</td></tr>
+  <tr><td>Overtime</td><td>KES ${fmt(rec.overtimePay)}</td><td>Other Deductions</td><td>KES ${fmt(rec.otherDeductions)}</td></tr>
+  <tr><td><strong>Gross Pay</strong></td><td><strong>KES ${fmt(rec.grossPay)}</strong></td><td><strong>Total Deductions</strong></td><td><strong>KES ${fmt(rec.totalDeductions)}</strong></td></tr>
+</table>
+<table>
+  <tr class="net"><td colspan="3"><strong>NET PAY: KES ${fmt(rec.netPay)}</strong></td></tr>
+</table>`;
+
+    const result = await sendPayslipEmail({ to, name, month: rec.month, payslipHtml });
+    if (result.dev) {
+      return res.json({ success: true, message: `[DEV] Payslip email logged to console for ${to}`, dev: true });
+    }
+    if (!result.sent) {
+      return res.status(500).json({ success: false, message: result.reason || "Failed to send email" });
+    }
+    res.json({ success: true, message: `Payslip sent to ${to}` });
+  } catch (err) { next(err); }
+}
+
+function _esc(str) {
+  return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+module.exports = {
+  listPayrolls, createPayroll, updatePayroll, deletePayroll,
+  getPayrollSettings, savePayrollSettings,
+  getBanks, getBankBranches,
+  bulkRunPayroll, bulkUpdateStatus, sendPayslip,
+};

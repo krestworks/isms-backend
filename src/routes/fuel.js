@@ -8,6 +8,7 @@ const {
   listDeliveries, createDelivery,
   listReconciliations, createReconciliation, approveReconciliation,
   listProducts, upsertProduct, deleteProduct,
+  listPumps, createPump, updatePump, deletePump,
   getSummary, getMonthlySummary,
 } = require("../controllers/fuelController");
 
@@ -44,5 +45,11 @@ router.post(  "/reconciliations/:id/approve", requirePermission("fuel.reconcilia
 router.get(   "/products",        requirePermission("fuel.sales.view"),    listProducts);
 router.put(   "/products",        requirePermission("fuel.tanks.edit"),    upsertProduct);
 router.delete("/products/:id",    requirePermission("fuel.tanks.edit"),    deleteProduct);
+
+// ── Pumps ─────────────────────────────────────────────────────────────────────
+router.get(   "/pumps",           requirePermission("fuel.tanks.view"),    listPumps);
+router.post(  "/pumps",           requirePermission("fuel.tanks.create"),  createPump);
+router.put(   "/pumps/:id",       requirePermission("fuel.tanks.edit"),    updatePump);
+router.delete("/pumps/:id",       requirePermission("fuel.tanks.edit"),    deletePump);
 
 module.exports = router;

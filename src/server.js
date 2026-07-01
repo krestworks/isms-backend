@@ -17,9 +17,20 @@ app.use("/api/v1/public", publicJobRoutes);
 
 // ── Security ─────────────────────────────────────────────────────────────────
 app.use(helmet());
+const allowedOrigins = process.env.CORS_ORIGINS
+  ? process.env.CORS_ORIGINS.split(",").map((o) => o.trim())
+  : [config.frontendUrl];
+
 app.use(cors({
-  origin: config.frontendUrl,
-  credentials: true,             // allow cookies
+  origin: (origin, cb) => {
+    // Allow requests with no origin (mobile apps, curl, Postman)
+    if (!origin) return cb(null, true);
+    // In development allow any localhost port
+    if (config.isDev && /^https?:\/\/localhost(:\d+)?$/.test(origin)) return cb(null, true);
+    if (allowedOrigins.includes(origin)) return cb(null, true);
+    cb(new Error(`CORS: origin ${origin} not allowed`));
+  },
+  credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization", "x-station-id"],
 }));

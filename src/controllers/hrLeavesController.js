@@ -164,6 +164,31 @@ async function getLeaveBalances(req, res, next) {
   try {
     const { employeeId, year: qYear } = req.query;
     const year = parseInt(qYear, 10) || new Date().getFullYear();
+    const isManager = ["Admin", "Manager", "LocationHead"].includes(req.user.activeRole);
+
+    // Manager with no employeeId filter — return ALL employees' balances for the station
+    if (!employeeId && isManager) {
+      const stationWhere = await stationScopeWhere(req);
+      const balances = await prisma.leaveBalance.findMany({
+        where: { year, employee: stationWhere },
+        include: {
+          leaveType: { select: { id: true, name: true, isPaid: true, daysAllowed: true } },
+          employee: {
+            select: {
+              id: true, employeeNumber: true,
+              user: { select: { id: true, name: true, email: true } },
+              department: { select: { id: true, name: true } },
+            },
+          },
+        },
+        orderBy: [{ employee: { employeeNumber: "asc" } }, { leaveType: { name: "asc" } }],
+      });
+      const data = balances.map(b => ({
+        leaveType: b.leaveType, year: b.year, total: b.total, used: b.used, pending: b.pending,
+        available: b.total - b.used - b.pending, employee: b.employee,
+      }));
+      return res.json({ success: true, data });
+    }
 
     const callerEmployee = await prisma.employee.findUnique({ where: { userId: req.user.sub } });
     const scopedEmployeeId = employeeId || callerEmployee?.id;
@@ -173,7 +198,6 @@ async function getLeaveBalances(req, res, next) {
     const emp = await prisma.employee.findUnique({ where: { id: scopedEmployeeId } });
     if (!emp) return res.status(404).json({ success: false, message: "Employee not found" });
 
-    const isManager = ["Admin", "Manager", "LocationHead"].includes(req.user.activeRole);
     if (!isManager && callerEmployee?.id !== scopedEmployeeId) return res.status(403).json({ success: false, message: "Access denied" });
     if (!await canAccessStation(req, emp.stationId)) return res.status(403).json({ success: false, message: "Access denied" });
 

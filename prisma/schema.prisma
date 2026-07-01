@@ -1,5 +1,6 @@
 generator client {
-  provider = "prisma-client-js"
+  provider   = "prisma-client-js"
+  engineType = "library"
 }
 
 datasource db {
@@ -230,6 +231,7 @@ model Employee {
   paymentMethod    String?   // Cash | MobileMoney | Bank
   salaryGrade      String?
   basicSalary      Float?
+  workModules      String?   @db.Text  // JSON array: ["Fuel","LPG"] — modules this employee is assigned to
   status           String    @default("Active")
   terminatedAt     DateTime?
   terminationNote  String?   @db.Text
@@ -582,6 +584,20 @@ model FuelProduct {
   updatedAt       DateTime @updatedAt
 
   @@unique([stationId, fuelType])
+}
+
+model FuelPump {
+  id         String   @id @default(cuid())
+  stationId  String
+  pumpNumber Int
+  name       String
+  tankId     String?
+  nozzles    Int      @default(1)
+  status     String   @default("active")
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([stationId, pumpNumber])
 }
 
 // ── LPG Module ────────────────────────────────────────────────────────────────

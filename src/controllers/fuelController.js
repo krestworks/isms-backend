@@ -148,6 +148,21 @@ async function createSale(req, res, next) {
     if (!fuelType || !litres || !pricePerLitre || !pumpNumber || !date)
       return res.status(422).json({ success: false, message: "fuelType, litres, pricePerLitre, pumpNumber, date are required" });
 
+    // Stock validation: ensure the tank has enough fuel before recording the sale
+    if (tankId) {
+      const tank = await prisma.fuelTank.findUnique({ where: { id: tankId } });
+      if (!tank) return res.status(404).json({ success: false, message: "Tank not found" });
+      if (tank.status !== "active") {
+        return res.status(422).json({ success: false, message: `Tank "${tank.name}" is not active` });
+      }
+      if (tank.currentLevel < +litres) {
+        return res.status(422).json({
+          success: false,
+          message: `Insufficient fuel: "${tank.name}" has ${tank.currentLevel.toFixed(2)}L available, sale requires ${(+litres).toFixed(2)}L`,
+        });
+      }
+    }
+
     const amount    = +litres * +pricePerLitre;
     const netAmount = amount - +discount;
 
@@ -407,6 +422,61 @@ async function deleteProduct(req, res, next) {
   } catch (err) { next(err); }
 }
 
+// ── PUMPS ─────────────────────────────────────────────────────────────────────
+
+async function listPumps(req, res, next) {
+  try {
+    const where = await stationScopeWhere(req);
+    const [pumps, tanks] = await Promise.all([
+      prisma.fuelPump.findMany({ where, orderBy: { pumpNumber: "asc" } }),
+      prisma.fuelTank.findMany({ where }),
+    ]);
+    const tankMap = Object.fromEntries(tanks.map(t => [t.id, t]));
+    const data = pumps.map(p => ({ ...p, tank: p.tankId ? (tankMap[p.tankId] ?? null) : null }));
+    res.json({ success: true, data });
+  } catch (err) { next(err); }
+}
+
+async function createPump(req, res, next) {
+  try {
+    const stationId = await resolveStation(req);
+    const { pumpNumber, name, tankId, nozzles, status } = req.body;
+    if (!pumpNumber || !name) return res.status(400).json({ success: false, message: "Pump number and name are required" });
+    const pump = await prisma.fuelPump.create({
+      data: { stationId, pumpNumber: +pumpNumber, name, tankId: tankId || null, nozzles: +(nozzles ?? 1), status: status || "active" },
+    });
+    res.status(201).json({ success: true, message: "Pump created", data: pump });
+  } catch (err) { next(err); }
+}
+
+async function updatePump(req, res, next) {
+  try {
+    const pump = await prisma.fuelPump.findUnique({ where: { id: req.params.id } });
+    if (!pump) return res.status(404).json({ success: false, message: "Pump not found" });
+    const { pumpNumber, name, tankId, nozzles, status } = req.body;
+    const updated = await prisma.fuelPump.update({
+      where: { id: req.params.id },
+      data: {
+        ...(pumpNumber !== undefined && { pumpNumber: +pumpNumber }),
+        ...(name !== undefined && { name }),
+        ...(tankId !== undefined && { tankId: tankId || null }),
+        ...(nozzles !== undefined && { nozzles: +nozzles }),
+        ...(status !== undefined && { status }),
+      },
+    });
+    res.json({ success: true, message: "Pump updated", data: updated });
+  } catch (err) { next(err); }
+}
+
+async function deletePump(req, res, next) {
+  try {
+    const pump = await prisma.fuelPump.findUnique({ where: { id: req.params.id } });
+    if (!pump) return res.status(404).json({ success: false, message: "Pump not found" });
+    await prisma.fuelPump.delete({ where: { id: req.params.id } });
+    res.json({ success: true, message: "Pump deleted" });
+  } catch (err) { next(err); }
+}
+
 // ── MONTHLY REVENUE SUMMARY (dashboard chart) ─────────────────────────────────
 
 async function getMonthlySummary(req, res, next) {
@@ -484,5 +554,6 @@ module.exports = {
   listDeliveries, createDelivery,
   listReconciliations, createReconciliation, approveReconciliation,
   listProducts, upsertProduct, deleteProduct,
+  listPumps, createPump, updatePump, deletePump,
   getSummary, getMonthlySummary,
 };
