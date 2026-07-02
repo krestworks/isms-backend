@@ -1,5 +1,5 @@
 "use strict";
-/**
+/****
  * Business Accounts tests — SuperAdmin creates accounts, invites Admin,
  * account status management, and access-control checks.
  */
