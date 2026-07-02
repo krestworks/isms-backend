@@ -244,11 +244,11 @@ async function bulkRunPayroll(req, res, next) {
     if (scopeWhere.stationId && typeof scopeWhere.stationId === "string") {
       stationFilter = { stationId: scopeWhere.stationId };
     } else if (scopeWhere.stationId?.in) {
-      stationFilter = { OR: [{ stationId: { in: scopeWhere.stationId.in } }, { stationId: null }] };
+      stationFilter = { OR: [{ stationId: { in: scopeWhere.stationId.in } }, { stationId: { equals: null } }] };
     } else if (accountId) {
       const ids = await getAccountStationIds(accountId);
       if (ids && ids.length > 0) {
-        stationFilter = { OR: [{ stationId: { in: ids } }, { stationId: null }] };
+        stationFilter = { OR: [{ stationId: { in: ids } }, { stationId: { equals: null } }] };
       }
     }
     // SuperAdmin: no station filter
@@ -544,22 +544,30 @@ async function sendPayslip(req, res, next) {
     } catch { /* payroll settings optional */ }
 
     const payslipHtml = `
-<table>
-  <tr><th>Employee</th><td>${_esc(name)}</td><th>Emp #</th><td>${_esc(emp.employeeNumber || "—")}</td></tr>
-  <tr><th>Department</th><td>${_esc(emp.department?.name || "—")}</td><th>Job Title</th><td>${_esc(emp.jobTitle?.title || "—")}</td></tr>
-  <tr><th>Employee KRA PIN</th><td>${_esc(emp.kraPin || "—")}</td><th>Employer KRA PIN</th><td>${_esc(employerKraPin || "—")}</td></tr>
-  <tr><th>Month</th><td>${_esc(rec.month)}</td><th>Status</th><td>${_esc(rec.status)}</td></tr>
+<table style="width:100%;border-collapse:collapse;margin-bottom:12px">
+  <tr><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Employee</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(name)}</td><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Emp #</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(emp.employeeNumber || "—")}</td></tr>
+  <tr><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Department</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(emp.department?.name || "—")}</td><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Job Title</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(emp.jobTitle?.title || "—")}</td></tr>
+  <tr><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Employee KRA PIN</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(emp.kraPin || "—")}</td><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Employer KRA PIN</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(employerKraPin || "—")}</td></tr>
+  <tr><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Month</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(rec.month)}</td><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Status</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(rec.status)}</td></tr>
 </table>
-<table>
-  <tr><th colspan="2">Earnings</th><th colspan="2">Deductions</th></tr>
-  <tr><td>Basic Salary</td><td>KES ${fmt(rec.basicSalary)}</td><td>SHA</td><td>KES ${fmt(rec.nhif)}</td></tr>
-  <tr><td>House Allowance</td><td>KES ${fmt(rec.houseAllowance)}</td><td>NSSF</td><td>KES ${fmt(rec.nssf)}</td></tr>
-  <tr><td>Transport Allowance</td><td>KES ${fmt(rec.transportAllowance)}</td><td>PAYE</td><td>KES ${fmt(rec.paye)}</td></tr>
-  <tr><td>Overtime</td><td>KES ${fmt(rec.overtimePay)}</td><td>Other Deductions</td><td>KES ${fmt(rec.otherDeductions)}</td></tr>
-  <tr><td><strong>Gross Pay</strong></td><td><strong>KES ${fmt(rec.grossPay)}</strong></td><td><strong>Total Deductions</strong></td><td><strong>KES ${fmt(rec.totalDeductions)}</strong></td></tr>
+<table style="width:100%;border-collapse:collapse;margin-bottom:12px">
+  <tr><td colspan="2" style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8">EARNINGS</td><td style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8;text-align:right">Amount (KES)</td></tr>
+  <tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Basic Salary</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.basicSalary)}</td></tr>
+  ${rec.houseAllowance > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">House Allowance</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.houseAllowance)}</td></tr>` : ""}
+  ${rec.transportAllowance > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Transport Allowance</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.transportAllowance)}</td></tr>` : ""}
+  ${rec.overtimePay > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Overtime Pay</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.overtimePay)}</td></tr>` : ""}
+  <tr><td colspan="2" style="background:#f0f4ff;font-weight:700;border:2px solid #aaa;padding:5px 8px">GROSS PAY</td><td style="background:#f0f4ff;font-weight:700;border:2px solid #aaa;padding:5px 8px;text-align:right">KES ${fmt(rec.grossPay)}</td></tr>
 </table>
-<table>
-  <tr class="net"><td colspan="3"><strong>NET PAY: KES ${fmt(rec.netPay)}</strong></td></tr>
+<table style="width:100%;border-collapse:collapse;margin-bottom:12px">
+  <tr><td colspan="2" style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8">DEDUCTIONS</td><td style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8;text-align:right">Amount (KES)</td></tr>
+  ${rec.nhif > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">SHA (Social Health Authority)</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.nhif)}</td></tr>` : ""}
+  ${rec.nssf > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">NSSF</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.nssf)}</td></tr>` : ""}
+  ${rec.paye > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">PAYE Tax</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.paye)}</td></tr>` : ""}
+  ${rec.otherDeductions > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Other Deductions</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.otherDeductions)}</td></tr>` : ""}
+  <tr><td colspan="2" style="background:#fff0f0;color:#b91c1c;font-weight:700;border:2px solid #aaa;padding:5px 8px">TOTAL DEDUCTIONS</td><td style="background:#fff0f0;color:#b91c1c;font-weight:700;border:2px solid #aaa;padding:5px 8px;text-align:right">KES ${fmt(rec.totalDeductions)}</td></tr>
+</table>
+<table style="width:100%;border-collapse:collapse;margin-bottom:12px">
+  <tr><td colspan="2" style="background:#1e3a5f;color:#fff;font-weight:700;font-size:14px;text-align:center;padding:10px;border:1px solid #1e3a5f">NET PAY: KES ${fmt(rec.netPay)}</td></tr>
 </table>`;
 
     const result = await sendPayslipEmail({ to, name, month: rec.month, payslipHtml });

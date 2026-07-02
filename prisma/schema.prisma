@@ -1035,6 +1035,7 @@ model BizBusiness {
   name          String
   taxRate       Float    @default(16)
   currency      String   @default("KES")
+  kraPin        String?
   receiptHeader String?
   receiptFooter String?
   status        String   @default("active")

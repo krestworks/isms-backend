@@ -76,7 +76,7 @@ async function listEmployees(req, res, next) {
         // Include station employees + employees with no station assigned yet
         where.OR = [
           { stationId: { in: accountStationIds } },
-          { stationId: null },
+          { stationId: { equals: null } },
         ];
       }
       // If account has no stations, show any null-station employees (still belong to account)

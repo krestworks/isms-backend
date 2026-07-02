@@ -32,10 +32,10 @@ async function getBusiness(req, res) {
 async function createBusiness(req, res) {
   try {
     const stationId = await resolveStation(req);
-    const { type, name, taxRate, currency, receiptHeader, receiptFooter } = req.body;
+    const { type, name, taxRate, currency, kraPin, receiptHeader, receiptFooter } = req.body;
     if (!type || !name) return err(res, "type and name required", 400);
     const b = await prisma.bizBusiness.create({
-      data: { stationId, type, name, taxRate: taxRate ?? 16, currency: currency ?? "KES", receiptHeader, receiptFooter },
+      data: { stationId, type, name, taxRate: taxRate ?? 16, currency: currency ?? "KES", kraPin: kraPin || null, receiptHeader, receiptFooter },
     });
     ok(res, b, 201);
   } catch (e) { err(res, e.message); }
@@ -336,57 +336,71 @@ async function createSale(req, res) {
     const { items, businessId, discount = 0, paymentMethod = "Cash", amountPaid, cashier, tableId, tableNo, notes } = req.body;
     if (!businessId || !items?.length) return err(res, "businessId and items required", 400);
 
-    // Stock validation: check every product item has sufficient stock before committing
-    for (const item of items) {
-      if (!item.productId) continue;
-      const product = await prisma.bizProduct.findUnique({ where: { id: item.productId } });
-      if (!product) return err(res, `Product not found: ${item.name || item.productId}`, 404);
-      if (product.stockQty < item.qty) {
-        return err(res, `"${product.name}" is out of stock — ${product.stockQty} available, ${item.qty} requested`, 422);
-      }
-    }
-
     const business = await prisma.bizBusiness.findUnique({ where: { id: businessId } });
     const taxRate  = business?.taxRate ?? 0;
-
     const subtotal    = items.reduce((s, i) => s + (i.totalPrice ?? i.qty * i.unitPrice), 0);
-    const taxAmount   = Math.round(subtotal * taxRate / 100 * 100) / 100;
-    const totalAmount = subtotal - discount + taxAmount;
+    // Accept pre-computed tax/total from frontend (tax-inclusive model) or calculate server-side
+    const taxAmount   = req.body.taxAmount   != null ? req.body.taxAmount   : Math.round(subtotal * taxRate / 100 * 100) / 100;
+    const totalAmount = req.body.totalAmount != null ? req.body.totalAmount : subtotal - discount + taxAmount;
     const change      = Math.max(0, (amountPaid ?? totalAmount) - totalAmount);
 
-    const ops = [
-      prisma.bizSale.create({
+    // ── Atomic: lock product rows, validate stock, deduct, record — all in one transaction ──
+    const result = await prisma.$transaction(async (tx) => {
+      for (const item of items) {
+        if (!item.productId) continue;
+
+        // Atomic conditional decrement — UPDATE only succeeds if stockQty >= qty requested.
+        // MySQL InnoDB acquires an exclusive row lock on UPDATE, preventing concurrent oversell.
+        const updated = await tx.bizProduct.updateMany({
+          where: { id: item.productId, stockQty: { gte: item.qty } },
+          data:  { stockQty: { decrement: item.qty } },
+        });
+
+        if (updated.count === 0) {
+          // Either product doesn't exist or insufficient stock
+          const p = await tx.bizProduct.findUnique({ where: { id: item.productId } });
+          if (!p) throw Object.assign(new Error(`Product not found: ${item.name || item.productId}`), { status: 404 });
+          throw Object.assign(
+            new Error(`"${p.name}" has insufficient stock — ${p.stockQty} available, ${item.qty} requested`),
+            { status: 422 },
+          );
+        }
+      }
+
+      // Create the sale record inside the same transaction
+      const sale = await tx.bizSale.create({
         data: {
           businessId, saleRef: saleRef(), date: today(),
           items: JSON.stringify(items), subtotal, discount, taxRate, taxAmount, totalAmount,
           paymentMethod, amountPaid: amountPaid ?? totalAmount, change, cashier, tableId, tableNo, notes,
           status: "paid",
         },
-      }),
-    ];
+      });
 
-    for (const item of items) {
-      if (!item.productId) continue;
-      const product = await prisma.bizProduct.findUnique({ where: { id: item.productId } });
-      if (!product) continue;
-      const before = product.stockQty;
-      const after  = before - item.qty;
-      ops.push(
-        prisma.bizProduct.update({ where: { id: item.productId }, data: { stockQty: after } }),
-        prisma.bizStockMovement.create({
+      // Stock movement records (read post-decrement value; before = after + qty)
+      for (const item of items) {
+        if (!item.productId) continue;
+        const product = await tx.bizProduct.findUnique({ where: { id: item.productId } });
+        if (!product) continue;
+        const after  = product.stockQty;
+        const before = after + item.qty;
+        await tx.bizStockMovement.create({
           data: {
             businessId, productId: item.productId, productName: item.name ?? product.name,
             type: "sale_out", qty: item.qty, before, after,
-            reference: "POS Sale", date: today(),
+            reference: sale.saleRef, date: today(),
           },
-        }),
-      );
-    }
+        });
+      }
 
-    const results = await prisma.$transaction(ops);
-    const sale = results[0];
-    ok(res, { ...sale, items: safeJson(sale.items, []) }, 201);
-  } catch (e) { err(res, e.message); }
+      return sale;
+    }, { timeout: 10_000 });
+
+    ok(res, { ...result, items: safeJson(result.items, []) }, 201);
+  } catch (e) {
+    if (e.code === "P2034") return err(res, "Transaction conflict — please try again", 409);
+    err(res, e.message, e.status ?? 500);
+  }
 }
 
 async function voidSale(req, res) {
@@ -600,28 +614,28 @@ function safeJson(v, fallback) {
   catch { return fallback; }
 }
 
-// Deduct stock for a completed sale — shared by createSale and payment confirmation
-async function deductStock(sale, items) {
-  const ops = [];
+// Atomically deduct stock inside an existing Prisma interactive transaction (tx).
+// Best-effort for Pesapal flows: if a product is already at 0 we skip rather than failing the whole payment.
+async function deductStockInTx(tx, sale, items) {
   for (const item of items) {
     if (!item.productId) continue;
-    const product = await prisma.bizProduct.findUnique({ where: { id: item.productId } });
+    const updated = await tx.bizProduct.updateMany({
+      where: { id: item.productId, stockQty: { gte: item.qty } },
+      data:  { stockQty: { decrement: item.qty } },
+    });
+    if (updated.count === 0) continue; // already at 0 or product removed — skip
+    const product = await tx.bizProduct.findUnique({ where: { id: item.productId } });
     if (!product) continue;
-    const before = product.stockQty;
-    const after  = before - item.qty;
-    ops.push(
-      prisma.bizProduct.update({ where: { id: item.productId }, data: { stockQty: after } }),
-      prisma.bizStockMovement.create({
-        data: {
-          businessId: sale.businessId, productId: item.productId,
-          productName: item.name ?? product.name,
-          type: "sale_out", qty: item.qty, before, after,
-          reference: sale.saleRef, date: today(),
-        },
-      }),
-    );
+    await tx.bizStockMovement.create({
+      data: {
+        businessId: sale.businessId, productId: item.productId,
+        productName: item.name ?? product.name,
+        type: "sale_out", qty: item.qty,
+        before: product.stockQty + item.qty, after: product.stockQty,
+        reference: sale.saleRef, date: today(),
+      },
+    });
   }
-  return ops;
 }
 
 // ── Products — barcode/SKU lookup ─────────────────────────────────────────────
@@ -764,20 +778,13 @@ async function checkPaymentStatus(req, res) {
 
     if (pesapal.isCompleted(code)) {
       const items = safeJson(sale.items, []);
-      const stockOps = await deductStock(sale, items);
-
-      const [updatedSale] = await prisma.$transaction([
-        prisma.bizSale.update({
+      const updatedSale = await prisma.$transaction(async (tx) => {
+        await deductStockInTx(tx, sale, items);
+        return tx.bizSale.update({
           where: { id: sale.id },
-          data: {
-            status: "paid",
-            amountPaid: statusRes.amount || sale.totalAmount,
-            pesapalStatus: "Completed",
-          },
-        }),
-        ...stockOps,
-      ]);
-
+          data: { status: "paid", amountPaid: statusRes.amount || sale.totalAmount, pesapalStatus: "Completed" },
+        });
+      }, { timeout: 10_000 });
       return ok(res, { status: "Completed", sale: { ...updatedSale, items } });
     }
 
@@ -835,15 +842,14 @@ async function handleIPN(req, res) {
     if (!sale || sale.status === "paid") return;
 
     if (pesapal.isCompleted(code)) {
-      const items    = safeJson(sale.items, []);
-      const stockOps = await deductStock(sale, items);
-      await prisma.$transaction([
-        prisma.bizSale.update({
+      const items = safeJson(sale.items, []);
+      await prisma.$transaction(async (tx) => {
+        await deductStockInTx(tx, sale, items);
+        await tx.bizSale.update({
           where: { id: sale.id },
           data: { status: "paid", amountPaid: statusRes.amount || sale.totalAmount, pesapalStatus: "Completed" },
-        }),
-        ...stockOps,
-      ]);
+        });
+      }, { timeout: 10_000 });
     } else {
       await prisma.bizSale.update({
         where: { id: sale.id },
