@@ -31,7 +31,7 @@ async function createShiftPattern(req, res, next) {
       return res.status(422).json({ success: false, message: "name, startTime, and endTime are required" });
     }
 
-    const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+    const timeRe = /^\d{1,2}:\d{2}(:\d{2})?$/;
     if (!timeRe.test(startTime) || !timeRe.test(endTime)) {
       return res.status(422).json({ success: false, message: "startTime and endTime must be in HH:mm format" });
     }
@@ -63,7 +63,7 @@ async function updateShiftPattern(req, res, next) {
     }
 
     const { name, startTime, endTime, isDefault } = req.body;
-    const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+    const timeRe = /^\d{1,2}:\d{2}(:\d{2})?$/;
     if (startTime && !timeRe.test(startTime)) {
       return res.status(422).json({ success: false, message: "startTime must be in HH:mm format" });
     }
@@ -352,11 +352,11 @@ async function upsertAttendance(req, res, next) {
       }
     }
 
-    // Build checkIn/checkOut as full DateTime if only time strings provided (HH:mm)
+    // Build checkIn/checkOut as full DateTime from either "HH:mm", "HH:mm:ss", or a full ISO string
     const buildDateTime = (timeOrDt, baseDate) => {
       if (!timeOrDt) return null;
-      if (timeOrDt.length <= 5) {
-        // HH:mm format — combine with the attendance date
+      // Matches "8:00", "08:00", "8:30:00", "08:30:00" — time-only strings
+      if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(timeOrDt)) {
         const [h, m] = timeOrDt.split(":").map(Number);
         const dt = new Date(baseDate);
         dt.setHours(h, m, 0, 0);

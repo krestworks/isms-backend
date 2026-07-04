@@ -113,7 +113,7 @@ router.get("/leaves/balances",       requirePermission("hr.leaves.view"),       
 
 // Leave requests
 router.get   ("/leaves",                    requirePermission("hr.leaves.view"),    leaves.listLeaveRequests);
-router.post  ("/leaves",                    requirePermission("hr.leaves.view"),    leaves.submitLeaveRequest);
+router.post  ("/leaves",                    requirePermission("hr.leaves.view"),    submitLeaveRequestRules, validate, leaves.submitLeaveRequest);
 router.get   ("/leaves/export",             requirePermission("hr.leaves.view"),    leaves.exportLeaves);
 router.post  ("/leaves/adjust-balance",     requirePermission("hr.leaves.manage"),  leaves.adjustLeaveBalance);
 router.get   ("/leaves/:id",                requirePermission("hr.leaves.view"),    leaves.getLeaveRequest);
@@ -150,7 +150,9 @@ router.get("/banks/:code/branches",   payroll.getBankBranches);
 router.get   ("/payroll/settings",     requirePermission("hr.payroll.view"),    payroll.getPayrollSettings);
 router.put   ("/payroll/settings",     requirePermission("hr.payroll.process"), payroll.savePayrollSettings);
 router.post  ("/payroll/run",          requirePermission("hr.payroll.process"), payroll.bulkRunPayroll);
-router.put   ("/payroll/bulk-status",  requirePermission("hr.payroll.process"), payroll.bulkUpdateStatus);
+router.post  ("/payroll/bulk-create",        requirePermission("hr.payroll.process"), payroll.bulkCreatePayroll);
+router.put   ("/payroll/bulk-status",        requirePermission("hr.payroll.process"), payroll.bulkUpdateStatus);
+router.post  ("/payroll/bulk-send-payslips", requirePermission("hr.payroll.view"),    payroll.bulkSendPayslips);
 router.get   ("/payroll",                        requirePermission("hr.payroll.view"),    payroll.listPayrolls);
 router.post  ("/payroll",                        requirePermission("hr.payroll.process"), payroll.createPayroll);
 router.post  ("/payroll/:id/send-payslip",       requirePermission("hr.payroll.view"),    payroll.sendPayslip);

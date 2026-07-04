@@ -152,6 +152,8 @@ model RefreshToken {
   createdAt DateTime @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])       // sweep expired tokens
 }
 
 // ── HR Business Setup ─────────────────────────────────────────────────────────
@@ -249,6 +251,9 @@ model Employee {
   documents           EmployeeDocument[]
   payrolls            Payroll[]
   performanceTasks    PerformanceTask[]
+
+  @@index([stationId, status])    // staff list by station + status
+  @@index([stationId])            // all employees at a station
 }
 
 // ── Shifts & Attendance ───────────────────────────────────────────────────────
@@ -375,6 +380,9 @@ model LeaveRequest {
 
   employee  Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   leaveType LeaveType @relation(fields: [leaveTypeId], references: [id])
+
+  @@index([employeeId, status])   // list employee's leaves by status
+  @@index([status])               // HR dashboard pending approvals
 }
 
 // ── Notifications ─────────────────────────────────────────────────────────────
@@ -447,6 +455,7 @@ model Payroll {
   houseAllowance     Float    @default(0)
   transportAllowance Float    @default(0)
   overtimePay        Float    @default(0)
+  benefitInKind      Float    @default(0)
   grossPay           Float    @default(0)
   nhif               Float    @default(0)
   nssf               Float    @default(0)
@@ -462,6 +471,8 @@ model Payroll {
   employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
   @@unique([employeeId, month])
+  @@index([month, stationId])     // payroll run by month + station
+  @@index([stationId, status])    // filter by status within station
 }
 
 // ── Performance Tasks ─────────────────────────────────────────────────────────
@@ -841,6 +852,8 @@ model AuditLog {
   createdAt DateTime @default(now())
 
   user User @relation(fields: [userId], references: [id])
+
+  @@index([createdAt])    // time-range queries and compliance reports
 }
 
 // ── Automotive ────────────────────────────────────────────────────────────────

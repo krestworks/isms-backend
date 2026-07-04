@@ -53,6 +53,7 @@ async function createPayroll(req, res, next) {
     const {
       employeeId, month,
       basicSalary = 0, houseAllowance = 0, transportAllowance = 0, overtimePay = 0,
+      benefitInKind = 0,
       nhif = 0, nssf = 0, paye = 0, otherDeductions = 0,
       status = "pending", payDate,
     } = req.body;
@@ -79,6 +80,7 @@ async function createPayroll(req, res, next) {
         houseAllowance:     parseFloat(houseAllowance),
         transportAllowance: parseFloat(transportAllowance),
         overtimePay:        parseFloat(overtimePay),
+        benefitInKind:      parseFloat(benefitInKind),
         grossPay:           gross,
         nhif:               parseFloat(nhif),
         nssf:               parseFloat(nssf),
@@ -112,6 +114,7 @@ async function updatePayroll(req, res, next) {
 
     const {
       basicSalary, houseAllowance, transportAllowance, overtimePay,
+      benefitInKind,
       nhif, nssf, paye, otherDeductions,
       status, payDate,
     } = req.body;
@@ -120,6 +123,7 @@ async function updatePayroll(req, res, next) {
     const ha  = houseAllowance     !== undefined ? parseFloat(houseAllowance)     : rec.houseAllowance;
     const ta  = transportAllowance !== undefined ? parseFloat(transportAllowance) : rec.transportAllowance;
     const op  = overtimePay        !== undefined ? parseFloat(overtimePay)        : rec.overtimePay;
+    const bik = benefitInKind      !== undefined ? parseFloat(benefitInKind)      : (rec.benefitInKind ?? 0);
     const nh  = nhif               !== undefined ? parseFloat(nhif)               : rec.nhif;
     const ns  = nssf               !== undefined ? parseFloat(nssf)               : rec.nssf;
     const pa  = paye               !== undefined ? parseFloat(paye)               : rec.paye;
@@ -132,6 +136,7 @@ async function updatePayroll(req, res, next) {
       where: { id },
       data: {
         basicSalary: bs, houseAllowance: ha, transportAllowance: ta, overtimePay: op,
+        benefitInKind: bik,
         grossPay: gross,
         nhif: nh, nssf: ns, paye: pa, otherDeductions: od,
         totalDeductions: deductions,
@@ -211,8 +216,9 @@ function _nssf(g) {
   const t2 = Math.max(0, Math.min(g, 18000) - 6000) * 0.06;
   return Math.round(t1 + t2);
 }
-function _paye(g, nssf) {
-  const t = g - nssf;
+// bik (benefit in kind) adds to taxable income but NOT to cash gross, NSSF or SHA
+function _paye(cashGross, nssf, bik = 0) {
+  const t = (cashGross + bik) - nssf;
   let p = 0;
   if (t <= 24000)       p = t * 0.10;
   else if (t <= 32333)  p = 2400   + (t - 24000)  * 0.25;
@@ -239,19 +245,21 @@ async function bulkRunPayroll(req, res, next) {
     const scopeWhere  = await stationScopeWhere(req);
     const accountId   = req.user?.accountId ?? null;
 
-    // Build employee station filter — also include employees with no station assigned
+    // Build employee station filter
     let stationFilter = {};
     if (scopeWhere.stationId && typeof scopeWhere.stationId === "string") {
       stationFilter = { stationId: scopeWhere.stationId };
     } else if (scopeWhere.stationId?.in) {
-      stationFilter = { OR: [{ stationId: { in: scopeWhere.stationId.in } }, { stationId: { equals: null } }] };
+      stationFilter = { stationId: { in: scopeWhere.stationId.in } };
     } else if (accountId) {
       const ids = await getAccountStationIds(accountId);
       if (ids && ids.length > 0) {
-        stationFilter = { OR: [{ stationId: { in: ids } }, { stationId: { equals: null } }] };
+        stationFilter = { stationId: { in: ids } };
+      } else {
+        stationFilter = { stationId: "__none__" };
       }
     }
-    // SuperAdmin: no station filter
+    // SuperAdmin: no station filter (stationFilter stays {})
 
     const empWhere = { ...stationFilter, status: "Active" };
 
@@ -348,6 +356,7 @@ async function bulkRunPayroll(req, res, next) {
         stationId:  emp.stationId,
         month,
         basicSalary: basic, houseAllowance: 0, transportAllowance: 0, overtimePay: 0,
+        benefitInKind: 0,
         grossPay: basic, nhif: sha, nssf, paye, otherDeductions: 0,
         totalDeductions: totDed, netPay: Math.max(0, basic - totDed),
         absenceDeduction, absentDays, unpaidLeaveDays,
@@ -379,6 +388,7 @@ async function bulkRunPayroll(req, res, next) {
             data: {
               stationId: r.stationId, employeeId: r.employeeId, month: r.month,
               basicSalary: r.basicSalary, houseAllowance: 0, transportAllowance: 0, overtimePay: 0,
+              benefitInKind: 0,
               grossPay: r.grossPay, nhif: r.nhif, nssf: r.nssf, paye: r.paye, otherDeductions: 0,
               totalDeductions: r.totalDeductions, netPay: r.netPay, status: "pending",
             },
@@ -585,9 +595,176 @@ function _esc(str) {
   return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+// ── POST /hr/payroll/bulk-create ──────────────────────────────────────────────
+// Accepts all computed+adjusted payroll rows from a single payroll run.
+// Creates records in one transaction, skipping any that already exist.
+
+async function bulkCreatePayroll(req, res, next) {
+  try {
+    const stationId = await resolveStation(req);
+    const { month, rows } = req.body;
+
+    if (!month || !Array.isArray(rows) || !rows.length) {
+      return res.status(422).json({ success: false, message: "month and rows[] are required" });
+    }
+
+    // Load existing records for this month to detect skips
+    const scopeWhere = await stationScopeWhere(req);
+    const existing = await prisma.payroll.findMany({
+      where: { ...scopeWhere, month },
+      select: { employeeId: true },
+    });
+    const existingSet = new Set(existing.map(r => r.employeeId));
+
+    let created = 0, skipped = 0, failed = 0;
+    const errors = [];
+
+    // Create all records in a single transaction
+    await prisma.$transaction(async (tx) => {
+      for (const row of rows) {
+        if (row.noSalary) { skipped++; continue; }
+        if (existingSet.has(row.employeeId)) { skipped++; continue; }
+
+        const {
+          employeeId,
+          basicSalary    = row.basicSalary    ?? 0,
+          houseAllowance = row.houseAllowance  ?? 0,
+          transportAllowance = row.transportAllowance ?? 0,
+          overtimePay    = row.overtimePay    ?? 0,
+          benefitInKind  = row.benefitInKind  ?? 0,
+          nhif           = row.nhif           ?? 0,
+          nssf           = row.nssf           ?? 0,
+          paye           = row.paye           ?? 0,
+          otherDeductions = row.otherDeductions ?? 0,
+        } = row;
+
+        const gross      = basicSalary + houseAllowance + transportAllowance + overtimePay;
+        const deductions = nhif + nssf + paye + otherDeductions;
+        const net        = Math.max(0, gross - deductions);
+
+        try {
+          const emp = await tx.employee.findUnique({ where: { id: employeeId } });
+          if (!emp) { skipped++; continue; }
+
+          await tx.payroll.create({
+            data: {
+              stationId: stationId || emp.stationId,
+              employeeId, month,
+              basicSalary:        parseFloat(basicSalary),
+              houseAllowance:     parseFloat(houseAllowance),
+              transportAllowance: parseFloat(transportAllowance),
+              overtimePay:        parseFloat(overtimePay),
+              benefitInKind:      parseFloat(benefitInKind),
+              grossPay:           gross,
+              nhif:               parseFloat(nhif),
+              nssf:               parseFloat(nssf),
+              paye:               parseFloat(paye),
+              otherDeductions:    parseFloat(otherDeductions),
+              totalDeductions:    deductions,
+              netPay:             net,
+              status: "pending",
+            },
+          });
+          created++;
+        } catch (e) {
+          if (e.code === "P2002") { skipped++; }
+          else { failed++; errors.push(`${row.name || employeeId}: ${e.message}`); }
+        }
+      }
+    }, { timeout: 30_000 });
+
+    res.status(201).json({
+      success: true,
+      message: `Payroll run complete: ${created} created, ${skipped} skipped, ${failed} failed`,
+      data: { created, skipped, failed, month, errors: errors.slice(0, 10) },
+    });
+  } catch (err) { next(err); }
+}
+
+// ── POST /hr/payroll/bulk-send-payslips ──────────────────────────────────────
+
+async function bulkSendPayslips(req, res, next) {
+  try {
+    const { month, employeeIds } = req.body;
+    if (!month) return res.status(422).json({ success: false, message: "month is required" });
+
+    const scopeWhere = await stationScopeWhere(req);
+    const where = { ...scopeWhere, month };
+    if (Array.isArray(employeeIds) && employeeIds.length) {
+      where.employeeId = { in: employeeIds };
+    }
+
+    const records = await prisma.payroll.findMany({
+      where,
+      include: {
+        employee: {
+          select: {
+            id: true, employeeNumber: true, kraPin: true,
+            user:       { select: { name: true, email: true } },
+            department: { select: { name: true } },
+            jobTitle:   { select: { title: true } },
+          },
+        },
+      },
+    });
+
+    let sent = 0, failed = 0;
+    const errors = [];
+
+    for (const rec of records) {
+      const emp  = rec.employee;
+      const name = emp?.user?.name || "Employee";
+      const to   = emp?.user?.email;
+      if (!to) { failed++; errors.push(`${name}: no email`); continue; }
+
+      const fmt = (n) => Number(n || 0).toLocaleString("en-KE", { minimumFractionDigits: 2 });
+      const payslipHtml = `
+<table style="width:100%;border-collapse:collapse;margin-bottom:12px">
+  <tr><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Employee</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(name)}</td><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Emp #</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(emp.employeeNumber || "—")}</td></tr>
+  <tr><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Department</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(emp.department?.name || "—")}</td><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Month</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(rec.month)}</td></tr>
+</table>
+<table style="width:100%;border-collapse:collapse;margin-bottom:12px">
+  <tr><td colspan="2" style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8">EARNINGS</td><td style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8;text-align:right">Amount (KES)</td></tr>
+  <tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Basic Salary</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.basicSalary)}</td></tr>
+  ${rec.houseAllowance > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">House Allowance</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.houseAllowance)}</td></tr>` : ""}
+  ${rec.transportAllowance > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Transport Allowance</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.transportAllowance)}</td></tr>` : ""}
+  ${rec.overtimePay > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Overtime Pay</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.overtimePay)}</td></tr>` : ""}
+  <tr><td colspan="2" style="background:#f0f4ff;font-weight:700;border:2px solid #aaa;padding:5px 8px">GROSS PAY</td><td style="background:#f0f4ff;font-weight:700;border:2px solid #aaa;padding:5px 8px;text-align:right">KES ${fmt(rec.grossPay)}</td></tr>
+</table>
+<table style="width:100%;border-collapse:collapse;margin-bottom:12px">
+  <tr><td colspan="2" style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8">DEDUCTIONS</td><td style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8;text-align:right">Amount (KES)</td></tr>
+  ${rec.nhif > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">SHA (Social Health Authority)</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.nhif)}</td></tr>` : ""}
+  ${rec.nssf > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">NSSF</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.nssf)}</td></tr>` : ""}
+  ${rec.paye > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">PAYE Tax</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.paye)}</td></tr>` : ""}
+  ${rec.otherDeductions > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Other Deductions</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.otherDeductions)}</td></tr>` : ""}
+  <tr><td colspan="2" style="background:#fff0f0;color:#b91c1c;font-weight:700;border:2px solid #aaa;padding:5px 8px">TOTAL DEDUCTIONS</td><td style="background:#fff0f0;color:#b91c1c;font-weight:700;border:2px solid #aaa;padding:5px 8px;text-align:right">KES ${fmt(rec.totalDeductions)}</td></tr>
+</table>
+<table style="width:100%;border-collapse:collapse;margin-bottom:12px">
+  <tr><td style="background:#1e3a5f;color:#fff;font-weight:700;font-size:14px;text-align:center;padding:10px;border:1px solid #1e3a5f">NET PAY: KES ${fmt(rec.netPay)}</td></tr>
+</table>`;
+
+      try {
+        const result = await sendPayslipEmail({ to, name, month: rec.month, payslipHtml });
+        if (result.sent || result.dev) sent++;
+        else { failed++; errors.push(`${name}: ${result.reason || "send failed"}`); }
+      } catch (e) {
+        failed++;
+        errors.push(`${name}: ${e.message}`);
+      }
+    }
+
+    res.json({
+      success: true,
+      message: `Payslips sent: ${sent} sent, ${failed} failed`,
+      sent, failed,
+      errors: errors.slice(0, 10),
+    });
+  } catch (err) { next(err); }
+}
+
 module.exports = {
   listPayrolls, createPayroll, updatePayroll, deletePayroll,
   getPayrollSettings, savePayrollSettings,
   getBanks, getBankBranches,
-  bulkRunPayroll, bulkUpdateStatus, sendPayslip,
+  bulkRunPayroll, bulkCreatePayroll, bulkUpdateStatus, sendPayslip, bulkSendPayslips,
 };

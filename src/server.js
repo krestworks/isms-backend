@@ -1,31 +1,39 @@
 "use strict";
 require("dotenv").config();
-const express = require("express");
-const cors = require("cors");
-const helmet = require("helmet");
+const express      = require("express");
+const cors         = require("cors");
+const helmet       = require("helmet");
+const compression  = require("compression");
 const cookieParser = require("cookie-parser");
-const morgan = require("morgan");
-const { config } = require("./config/env");
-const routes = require("./routes");
+const morgan       = require("morgan");
+const rateLimit    = require("express-rate-limit");
+const { config }   = require("./config/env");
+const routes       = require("./routes");
 const publicJobRoutes = require("./routes/public");
 const { errorHandler, notFound } = require("./middleware/errorHandler");
 
 const app = express();
 
-// ── Public job board — any-origin CORS, wider body limit (mounted before app-level CORS) ──
+// ── Public job board — any-origin CORS, wider body limit ─────────────────────
 app.use("/api/v1/public", publicJobRoutes);
 
-// ── Security ─────────────────────────────────────────────────────────────────
-app.use(helmet());
+// ── Security headers ──────────────────────────────────────────────────────────
+app.use(helmet({
+  crossOriginEmbedderPolicy: false,          // allow embedding in iframes (careers page)
+  contentSecurityPolicy: config.isProd ? undefined : false, // enable CSP in prod only
+}));
+
+// ── Response compression (gzip) ───────────────────────────────────────────────
+app.use(compression({ threshold: 1024 })); // compress responses > 1kb
+
+// ── CORS ──────────────────────────────────────────────────────────────────────
 const allowedOrigins = process.env.CORS_ORIGINS
   ? process.env.CORS_ORIGINS.split(",").map((o) => o.trim())
   : [config.frontendUrl];
 
 app.use(cors({
   origin: (origin, cb) => {
-    // Allow requests with no origin (mobile apps, curl, Postman)
     if (!origin) return cb(null, true);
-    // In development allow any localhost port
     if (config.isDev && /^https?:\/\/localhost(:\d+)?$/.test(origin)) return cb(null, true);
     if (allowedOrigins.includes(origin)) return cb(null, true);
     cb(new Error(`CORS: origin ${origin} not allowed`));
@@ -35,10 +43,21 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization", "x-station-id"],
 }));
 
-// ── Parsing ───────────────────────────────────────────────────────────────────
-app.use(express.json({ limit: "5mb" }));
-app.use(express.urlencoded({ extended: false }));
+// ── Body parsing — 100kb limit (prevents large-payload attacks) ───────────────
+app.use(express.json({ limit: "100kb" }));
+app.use(express.urlencoded({ extended: false, limit: "100kb" }));
 app.use(cookieParser());
+
+// ── Global rate limiter — catch-all safety net (200 req/min per IP) ──────────
+const globalLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 200,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: "Too many requests, please slow down." },
+  skip: (req) => req.path === "/api/v1/health", // health check is exempt
+});
+app.use("/api/v1", globalLimiter);
 
 // ── Logging ───────────────────────────────────────────────────────────────────
 if (config.isDev) {

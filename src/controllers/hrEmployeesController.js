@@ -59,27 +59,26 @@ const EMPLOYEE_INCLUDE = {
 async function listEmployees(req, res, next) {
   try {
     const stationId = await resolveStation(req);
-    const { status, departmentId, module: moduleFilter, page = "1", limit = "25" } = req.query;
+    const { status, departmentId, employmentType, module: moduleFilter, page = "1", limit = "25" } = req.query;
     const pageNum  = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.min(500, Math.max(1, parseInt(limit, 10) || 25));
 
     const where = {};
-    if (status)       where.status       = status;
-    if (departmentId) where.departmentId = departmentId;
-    if (moduleFilter) where.workModules  = { contains: moduleFilter };
+    if (status)         where.status         = status;
+    if (departmentId)   where.departmentId   = departmentId;
+    if (employmentType) where.employmentType = employmentType;
+    if (moduleFilter)   where.workModules    = { contains: moduleFilter };
 
     if (stationId) {
       where.stationId = stationId;
     } else if (req.user.accountId) {
       const accountStationIds = await getAccountStationIds(req.user.accountId);
       if (accountStationIds && accountStationIds.length > 0) {
-        // Include station employees + employees with no station assigned yet
-        where.OR = [
-          { stationId: { in: accountStationIds } },
-          { stationId: { equals: null } },
-        ];
+        where.stationId = { in: accountStationIds };
+      } else {
+        // Account exists but no stations — return nothing
+        where.stationId = "__none__";
       }
-      // If account has no stations, show any null-station employees (still belong to account)
     }
 
     const [employees, total] = await prisma.$transaction([

@@ -77,14 +77,15 @@ const createJobTitleRules = [
 
 const createShiftPatternRules = [
   body("name").isLength({ min: 1 }).trim().withMessage("Shift name is required"),
-  body("startTime").matches(/^([01]\d|2[0-3]):[0-5]\d$/).withMessage("startTime must be HH:mm"),
-  body("endTime").matches(/^([01]\d|2[0-3]):[0-5]\d$/).withMessage("endTime must be HH:mm"),
+  // Accept HH:mm or HH:mm:ss (browser time inputs may include seconds)
+  body("startTime").matches(/^\d{1,2}:\d{2}(:\d{2})?$/).withMessage("startTime must be HH:mm"),
+  body("endTime").matches(/^\d{1,2}:\d{2}(:\d{2})?$/).withMessage("endTime must be HH:mm"),
   body("isDefault").optional().isBoolean(),
 ];
 
 const createLeaveTypeRules = [
   body("name").isLength({ min: 1 }).trim().withMessage("Leave type name is required"),
-  body("daysAllowed").optional().isInt({ min: 1 }).withMessage("daysAllowed must be a positive integer"),
+  body("daysAllowed").optional().isInt({ min: 0 }).withMessage("daysAllowed must be 0 or a positive integer"),
   body("isPaid").optional().isBoolean().withMessage("isPaid must be a boolean"),
 ];
 
@@ -101,7 +102,7 @@ const approveLeaveRules = [
 ];
 
 const onboardEmployeeRules = [
-  body("startDate").isISO8601().withMessage("startDate must be a valid date (YYYY-MM-DD)"),
+  body("startDate").optional({ checkFalsy: true }).isISO8601().withMessage("startDate must be a valid date (YYYY-MM-DD)"),
   body("employmentType").optional().isIn(["FullTime", "PartTime", "Contract", "Intern"])
     .withMessage("employmentType must be one of: FullTime, PartTime, Contract, Intern"),
   body("contractType").optional().isIn(["Permanent", "Fixed-Term", "Casual"])
