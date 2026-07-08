@@ -396,6 +396,22 @@ describe("Water invoices", () => {
     expect(res.body.data.status).toBe("paid");
   });
 
+  test("Manager emails the invoice (dev mode logs, does not error)", async () => {
+    const res = await stationHeader(managerToken).post(`/api/v1/water/invoices/${invoiceId}/email`).send({ email: "client@example.com" });
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+  });
+
+  test("emailing an invoice without a recipient address is rejected (422)", async () => {
+    const res = await stationHeader(managerToken).post(`/api/v1/water/invoices/${invoiceId}/email`).send({});
+    expect(res.status).toBe(422);
+  });
+
+  test("Attendant cannot email an invoice (403)", async () => {
+    const res = await stationHeader(attendantToken).post(`/api/v1/water/invoices/${invoiceId}/email`).send({ email: "client@example.com" });
+    expect(res.status).toBe(403);
+  });
+
   test("Admin requests invoice deletion; Manager approves and it is removed", async () => {
     const res = await stationHeader(adminToken).delete(`/api/v1/water/invoices/${invoiceId}`);
     expect(res.status).toBe(202);

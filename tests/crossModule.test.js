@@ -149,6 +149,54 @@ describe("Central inventory sync — Fuel", () => {
   });
 });
 
+describe("Central inventory sync — LPG (computed per-size cylinder count)", () => {
+  const size = "SyncTest13kg";
+
+  test("registering cylinders creates a linked InventoryItem counting available stock", async () => {
+    for (let i = 0; i < 3; i++) {
+      await api(adminToken).post("/api/v1/lpg/cylinders").send({
+        serialNo: `SYNC-${size}-${i}`, size, sellingPrice: 2800, buyingPrice: 2200,
+      });
+    }
+    const item = await findInventoryItemBySource("lpg", `${stationId}:${size}`);
+    expect(item).toBeTruthy();
+    expect(item.currentQty).toBe(3);
+    expect(item.unit).toBe("cylinders");
+  });
+
+  test("a sale decrements the linked InventoryItem", async () => {
+    await api(managerToken).post("/api/v1/lpg/sales").send({
+      date: new Date().toISOString().split("T")[0], cylinderSize: size, unitPrice: 2800,
+    });
+    const item = await findInventoryItemBySource("lpg", `${stationId}:${size}`);
+    expect(item.currentQty).toBe(2);
+  });
+
+  test("voiding the sale restores the linked InventoryItem count", async () => {
+    const saleRes = await api(adminToken).get("/api/v1/lpg/sales");
+    const sale = saleRes.body.data.find(s => s.cylinderSize === size && s.paymentStatus !== "voided");
+    const reqRes = await api(adminToken).delete(`/api/v1/lpg/sales/${sale.id}`);
+    expect(reqRes.status).toBe(202);
+    const approveRes = await api(managerToken).post(`/api/v1/approvals/${reqRes.body.data.id}/approve`);
+    expect(approveRes.status).toBe(200);
+
+    const item = await findInventoryItemBySource("lpg", `${stationId}:${size}`);
+    expect(item.currentQty).toBe(3);
+  });
+
+  test("deleting a cylinder decrements the linked InventoryItem", async () => {
+    const cylRes = await api(adminToken).get("/api/v1/lpg/cylinders");
+    const cyl = cylRes.body.data.find(c => c.size === size && c.status === "available");
+    const reqRes = await api(adminToken).delete(`/api/v1/lpg/cylinders/${cyl.id}`);
+    expect(reqRes.status).toBe(202);
+    const approveRes = await api(managerToken).post(`/api/v1/approvals/${reqRes.body.data.id}/approve`);
+    expect(approveRes.status).toBe(200);
+
+    const item = await findInventoryItemBySource("lpg", `${stationId}:${size}`);
+    expect(item.currentQty).toBe(2);
+  });
+});
+
 // ── Part B: Finance auto-posting ──────────────────────────────────────────────
 
 describe("Finance auto-posting from sales", () => {

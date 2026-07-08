@@ -4,6 +4,7 @@ const rateLimit = require("express-rate-limit");
 const { authenticate } = require("../middleware/auth");
 const {
   login,
+  verifyLoginOtp,
   logout,
   refresh,
   getMe,
@@ -16,6 +17,13 @@ const {
   switchRole,
   getInvite,
   acceptInvite,
+  verifyEmail,
+  resendEmailVerification,
+  setPin,
+  clearPin,
+  verifyPin,
+  listSessions,
+  revokeSession,
 } = require("../controllers/authController");
 const {
   loginRules,
@@ -56,6 +64,7 @@ const forgotLimiter = rateLimit({
 
 // ── Public routes ─────────────────────────────────────────────────────────────
 router.post("/login",             loginLimiter,   loginRules,          validate, login);
+router.post("/login/otp",         loginLimiter,                                  verifyLoginOtp);
 router.post("/refresh",                                                           refresh);
 router.post("/password/reset",    forgotLimiter,  forgotPasswordRules, validate, requestPasswordReset);
 router.post("/password/confirm",                  resetPasswordRules,  validate, confirmPasswordReset);
@@ -63,6 +72,10 @@ router.post("/password/confirm",                  resetPasswordRules,  validate,
 // Invite / account activation (public — user has no token yet)
 router.get( "/invite/:token",                     getInvite);
 router.post("/invite/accept",                     acceptInvite);
+
+// Standalone email verification (public — user has no session yet)
+router.post("/verify-email",                      verifyEmail);
+router.post("/verify-email/resend", forgotLimiter,                              resendEmailVerification);
 
 // ── Protected routes ──────────────────────────────────────────────────────────
 router.post("/logout",            authenticate,                                   logout);
@@ -72,5 +85,14 @@ router.put( "/my-account",        authenticate,                                 
 router.put( "/profile",           authenticate,                                   updateProfile);
 router.put( "/change-password",   authenticate,  changePasswordRules, validate,  changePassword);
 router.put( "/switch-role",       authenticate,  switchRoleRules,     validate,  switchRole);
+
+// Quick-unlock PIN — POS lock-screen (see project memory: session-management ideas)
+router.put(  "/pin",              authenticate,                                   setPin);
+router.delete("/pin",             authenticate,                                   clearPin);
+router.post( "/pin/verify",       authenticate,                                   verifyPin);
+
+// Active sessions (self-service — see other devices, revoke one)
+router.get(   "/sessions",        authenticate,                                   listSessions);
+router.delete("/sessions/:id",    authenticate,                                   revokeSession);
 
 module.exports = router;

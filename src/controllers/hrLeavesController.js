@@ -20,40 +20,63 @@ async function generateLeaveRef(startDate) {
   return `${prefix}-${String(count + 1).padStart(4, "0")}`;
 }
 
-/** Count working days between two dates, respecting leave type policy */
-async function calcWorkingDays(leaveType, start, end, stationId, isHalfDay) {
-  if (isHalfDay) return 0.5;
+/**
+ * Builds the set of excluded public-holiday dates (YYYY-MM-DD, UTC) that fall
+ * within [start, end] for this leave type. Recurring holidays (e.g. New
+ * Year's Day) are checked against every calendar year the range touches, not
+ * just the start year, so a leave request spanning a year boundary still
+ * excludes both years' occurrences.
+ */
+async function buildHolidaySet(leaveType, stationId, start, end) {
+  if (!leaveType.excludeHolidays) return new Set();
 
-  const holidays = leaveType.excludeHolidays
-    ? await prisma.publicHoliday.findMany({
-        where: { OR: [{ stationId }, { stationId: "global" }] },
-      })
-    : [];
+  const holidays = await prisma.publicHoliday.findMany({
+    where: { OR: [{ stationId }, { stationId: "global" }] },
+  });
 
   const holidaySet = new Set();
   for (const h of holidays) {
     const hDate = new Date(h.date);
     if (h.isRecurring) {
-      const cursor2 = new Date(start);
-      while (cursor2 <= end) {
-        const yr = cursor2.getFullYear();
-        const d  = new Date(Date.UTC(yr, hDate.getUTCMonth(), hDate.getUTCDate()));
+      for (let yr = start.getUTCFullYear(); yr <= end.getUTCFullYear(); yr++) {
+        const d = new Date(Date.UTC(yr, hDate.getUTCMonth(), hDate.getUTCDate()));
         holidaySet.add(d.toISOString().split("T")[0]);
-        cursor2.setDate(cursor2.getDate() + 1);
       }
     } else {
-      holidaySet.add(new Date(h.date).toISOString().split("T")[0]);
+      holidaySet.add(hDate.toISOString().split("T")[0]);
     }
   }
+  return holidaySet;
+}
+
+function isWeekendUTC(date) {
+  const dow = date.getUTCDay();
+  return dow === 0 || dow === 6;
+}
+
+/**
+ * True if `date` counts as a leave day under this leave type's policy — i.e.
+ * it is NOT an excluded weekend or excluded public holiday. Used both to
+ * count how many days a request deducts from the balance and to decide
+ * which days get marked OnLeave in attendance, so the two always agree.
+ */
+function isCountedLeaveDay(date, leaveType, holidaySet) {
+  if (leaveType.excludeWeekends && isWeekendUTC(date)) return false;
+  if (holidaySet.has(date.toISOString().split("T")[0])) return false;
+  return true;
+}
+
+/** Count working days between two dates (inclusive), respecting leave type policy */
+async function calcWorkingDays(leaveType, start, end, stationId, isHalfDay) {
+  const holidaySet = await buildHolidaySet(leaveType, stationId, start, end);
+
+  if (isHalfDay) return isCountedLeaveDay(start, leaveType, holidaySet) ? 0.5 : 0;
 
   let days = 0;
   const cursor = new Date(start);
   while (cursor <= end) {
-    const dow     = cursor.getDay();
-    const dateStr = cursor.toISOString().split("T")[0];
-    const isWeekend = dow === 0 || dow === 6;
-    if (!(leaveType.excludeWeekends && isWeekend) && !holidaySet.has(dateStr)) days++;
-    cursor.setDate(cursor.getDate() + 1);
+    if (isCountedLeaveDay(cursor, leaveType, holidaySet)) days++;
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
   return days;
 }
@@ -262,8 +285,8 @@ async function validateLeavePolicy(leaveType, employee, start, end, isHalfDay, i
   // Notice period — skip if manager is applying for employee (allows backdating)
   if (!isByManager && leaveType.noticeDays > 0) {
     const minStart = new Date();
-    minStart.setDate(minStart.getDate() + leaveType.noticeDays);
-    minStart.setHours(0, 0, 0, 0);
+    minStart.setUTCDate(minStart.getUTCDate() + leaveType.noticeDays);
+    minStart.setUTCHours(0, 0, 0, 0);
     if (start < minStart) {
       errors.push(`This leave type requires at least ${leaveType.noticeDays} day(s) notice. Earliest start: ${minStart.toISOString().split("T")[0]}`);
     }
@@ -329,7 +352,7 @@ async function submitLeaveRequest(req, res, next) {
 
     // Backdating check — managers/HR can override
     if (!isByManager && !allowBackdate) {
-      const today = new Date(); today.setHours(0, 0, 0, 0);
+      const today = new Date(); today.setUTCHours(0, 0, 0, 0);
       if (start < today) {
         return res.status(422).json({ success: false, message: "Cannot backdate leave requests. Contact HR to apply backdated leave." });
       }
@@ -427,7 +450,7 @@ async function approveLeaveRequest(req, res, next) {
 
     if (!["approve", "reject"].includes(action)) return res.status(422).json({ success: false, message: "action must be 'approve' or 'reject'" });
 
-    const request = await prisma.leaveRequest.findUnique({ where: { id }, include: { employee: true } });
+    const request = await prisma.leaveRequest.findUnique({ where: { id }, include: { employee: true, leaveType: true } });
     if (!request) return res.status(404).json({ success: false, message: "Leave request not found" });
     if (request.status !== "Pending") return res.status(409).json({ success: false, message: `Request is already ${request.status.toLowerCase()}` });
 
@@ -449,16 +472,21 @@ async function approveLeaveRequest(req, res, next) {
       }),
     ]);
 
-    // When approved, mark attendance for those days as OnLeave
+    // When approved, mark attendance as OnLeave only for the days actually
+    // deducted from the balance — i.e. skip weekends/holidays the leave type
+    // excludes, so attendance and balance always agree on which days counted.
     if (action === "approve") {
+      const holidaySet = await buildHolidaySet(request.leaveType, request.employee.stationId, request.startDate, request.endDate);
       const records = [];
       const cursor = new Date(request.startDate);
       while (cursor <= request.endDate) {
-        const dayDate = new Date(cursor); dayDate.setHours(0, 0, 0, 0);
-        records.push({ employeeId: request.employeeId, date: dayDate });
-        cursor.setDate(cursor.getDate() + 1);
+        if (request.isHalfDay || isCountedLeaveDay(cursor, request.leaveType, holidaySet)) {
+          const dayDate = new Date(cursor); dayDate.setUTCHours(0, 0, 0, 0);
+          records.push({ employeeId: request.employeeId, date: dayDate });
+        }
+        cursor.setUTCDate(cursor.getUTCDate() + 1);
       }
-      // Upsert attendance as OnLeave for each approved day
+      // Upsert attendance as OnLeave for each counted day
       await Promise.all(records.map(r =>
         prisma.attendance.upsert({
           where: { employeeId_date: r },
@@ -492,6 +520,49 @@ async function approveLeaveRequest(req, res, next) {
   } catch (err) { next(err); }
 }
 
+// Core cancel logic — shared by the HR/manager route and the self-service
+// route (hrSelfController.js) so both enforce the exact same rules instead
+// of drifting the way submitLeaveRequest/submitLeave once did.
+//
+// An Approved leave can only be cancelled before it starts — once it's in
+// progress, some days may already have been taken, so cancelling outright
+// would silently wipe out real attendance. Adjusting the return date is the
+// correct tool for a leave that's already underway.
+async function cancelLeaveRequestCore(id) {
+  const request = await prisma.leaveRequest.findUnique({ where: { id }, include: { employee: true } });
+  if (!request) throw Object.assign(new Error("Leave request not found"), { status: 404 });
+  if (!["Pending", "Approved"].includes(request.status)) {
+    throw Object.assign(new Error(`Cannot cancel a ${request.status.toLowerCase()} request`), { status: 409 });
+  }
+
+  const wasApproved = request.status === "Approved";
+  const today = new Date(); today.setUTCHours(0, 0, 0, 0);
+  if (wasApproved && new Date(request.startDate) <= today) {
+    throw Object.assign(new Error("This leave has already started — adjust the return date instead of cancelling."), { status: 409 });
+  }
+
+  const year = request.startDate.getUTCFullYear();
+
+  await prisma.$transaction([
+    prisma.leaveRequest.update({ where: { id }, data: { status: "Cancelled" } }),
+    prisma.leaveBalance.update({
+      where: { employeeId_leaveTypeId_year: { employeeId: request.employeeId, leaveTypeId: request.leaveTypeId, year } },
+      data: wasApproved ? { used: { decrement: request.days } } : { pending: { decrement: request.days } },
+    }),
+  ]);
+
+  // Cancelling an Approved-but-not-yet-started leave means every OnLeave
+  // attendance row from approval is still in the future — safe to remove
+  // outright rather than try to "undo" a partially-taken leave.
+  if (wasApproved) {
+    await prisma.attendance.deleteMany({
+      where: { employeeId: request.employeeId, status: "OnLeave", date: { gte: request.startDate, lte: request.endDate } },
+    }).catch(() => {});
+  }
+
+  return request;
+}
+
 async function cancelLeaveRequest(req, res, next) {
   try {
     const { id } = req.params;
@@ -503,84 +574,129 @@ async function cancelLeaveRequest(req, res, next) {
 
     if (!isManager && request.employeeId !== callerEmployee?.id) return res.status(403).json({ success: false, message: "Access denied" });
     if (isManager && !await canAccessStation(req, request.employee.stationId)) return res.status(403).json({ success: false, message: "Access denied" });
-    if (!["Pending", "Approved"].includes(request.status)) return res.status(409).json({ success: false, message: `Cannot cancel a ${request.status.toLowerCase()} request` });
 
-    const year = request.startDate.getFullYear();
-    const wasApproved = request.status === "Approved";
-
-    await prisma.$transaction([
-      prisma.leaveRequest.update({ where: { id }, data: { status: "Cancelled" } }),
-      prisma.leaveBalance.update({
-        where: { employeeId_leaveTypeId_year: { employeeId: request.employeeId, leaveTypeId: request.leaveTypeId, year } },
-        data: wasApproved ? { used: { decrement: request.days } } : { pending: { decrement: request.days } },
-      }),
-    ]);
-
+    await cancelLeaveRequestCore(id);
     res.json({ success: true, message: "Leave request cancelled" });
-  } catch (err) { next(err); }
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ success: false, message: err.message });
+    next(err);
+  }
 }
 
-// ── Adjust leave request days (HR sets return date to shorten leave) ─────────
+// Core adjust logic (return date / days) — shared by the HR/manager route
+// and the self-service route. Handles both shortening (the common case —
+// employee returns early) and extending an existing request; keeps the
+// leave balance and any already-written OnLeave attendance rows in sync
+// either way.
+//
+// Once a leave is Approved and in progress (today is between start and end),
+// the new return date can never be before today — that would retroactively
+// un-take days already on record. Before it starts, or once it's fully
+// over, that constraint doesn't apply (the latter is blocked outright).
+async function adjustLeaveRequestCore(id, { returnDate, note }) {
+  if (!returnDate) throw Object.assign(new Error("returnDate is required"), { status: 422 });
+
+  const request = await prisma.leaveRequest.findUnique({
+    where: { id },
+    include: { employee: true, leaveType: true },
+  });
+  if (!request) throw Object.assign(new Error("Leave request not found"), { status: 404 });
+  if (!["Pending", "Approved"].includes(request.status)) {
+    throw Object.assign(new Error("Only Pending or Approved requests can be adjusted"), { status: 409 });
+  }
+
+  const today    = new Date(); today.setUTCHours(0, 0, 0, 0);
+  const oldStart = new Date(request.startDate);
+  const oldEnd   = new Date(request.endDate);
+  const newEnd   = new Date(returnDate);
+
+  if (request.status === "Approved" && today > oldEnd) {
+    throw Object.assign(new Error("This leave has already ended and cannot be adjusted"), { status: 409 });
+  }
+  if (newEnd < oldStart) {
+    throw Object.assign(new Error("Return date must be on or after the start date"), { status: 422 });
+  }
+  const isInProgress = request.status === "Approved" && oldStart <= today && today <= oldEnd;
+  if (isInProgress && newEnd < today) {
+    throw Object.assign(new Error("Return date cannot be before today for leave already in progress"), { status: 422 });
+  }
+
+  const newDays = await calcWorkingDays(request.leaveType, oldStart, newEnd, request.employee.stationId, request.isHalfDay);
+  const oldDays = request.days;
+  const diff    = oldDays - newDays; // positive = days freed up, negative = days added
+
+  const year = oldStart.getUTCFullYear();
+
+  const updated = await prisma.$transaction(async tx => {
+    const upd = await tx.leaveRequest.update({
+      where: { id },
+      data: { endDate: newEnd, days: newDays, note: note || request.note },
+    });
+    if (diff !== 0) {
+      const field = request.status === "Approved" ? "used" : "pending";
+      await tx.leaveBalance.update({
+        where: { employeeId_leaveTypeId_year: { employeeId: request.employeeId, leaveTypeId: request.leaveTypeId, year } },
+        data: { [field]: { decrement: diff } },
+      });
+    }
+    return upd;
+  });
+
+  // Attendance rows only exist once a leave has been Approved — keep them in
+  // sync with whichever direction the range moved.
+  if (request.status === "Approved") {
+    if (newEnd < oldEnd) {
+      const freedStart = new Date(newEnd); freedStart.setUTCDate(freedStart.getUTCDate() + 1);
+      await prisma.attendance.deleteMany({
+        where: { employeeId: request.employeeId, status: "OnLeave", date: { gte: freedStart, lte: oldEnd } },
+      }).catch(() => {});
+    } else if (newEnd > oldEnd) {
+      const holidaySet = await buildHolidaySet(request.leaveType, request.employee.stationId, oldEnd, newEnd);
+      const cursor = new Date(oldEnd); cursor.setUTCDate(cursor.getUTCDate() + 1);
+      const records = [];
+      while (cursor <= newEnd) {
+        if (request.isHalfDay || isCountedLeaveDay(cursor, request.leaveType, holidaySet)) {
+          const d = new Date(cursor); d.setUTCHours(0, 0, 0, 0);
+          records.push({ employeeId: request.employeeId, date: d });
+        }
+        cursor.setUTCDate(cursor.getUTCDate() + 1);
+      }
+      await Promise.all(records.map(r => prisma.attendance.upsert({
+        where: { employeeId_date: r },
+        update: { status: "OnLeave", note: `Leave ref: ${request.leaveRef || request.id}` },
+        create: { ...r, status: "OnLeave", note: `Leave ref: ${request.leaveRef || request.id}` },
+      }).catch(() => {})));
+    }
+  }
+
+  // Notify employee
+  if (request.employee?.userId) {
+    const ref = request.leaveRef || id.slice(-8).toUpperCase();
+    await notify(request.employee.userId, {
+      type: "leave_adjusted",
+      title: "Leave Days Adjusted",
+      message: `Your leave ${ref} has been adjusted from ${oldDays} to ${newDays} day(s). Return date: ${returnDate}.${note ? ` Note: ${note}` : ""}`,
+      link: "/employee-portal/leave",
+    });
+  }
+
+  return updated;
+}
+
 async function adjustLeaveRequest(req, res, next) {
   try {
     const { id } = req.params;
     const { returnDate, note } = req.body;
-
-    if (!returnDate) return res.status(422).json({ success: false, message: "returnDate is required" });
-
-    const request = await prisma.leaveRequest.findUnique({
-      where: { id },
-      include: { employee: true, leaveType: true },
-    });
+    const request = await prisma.leaveRequest.findUnique({ where: { id }, include: { employee: true } });
     if (!request) return res.status(404).json({ success: false, message: "Leave request not found" });
-    if (!["Pending", "Approved"].includes(request.status)) {
-      return res.status(409).json({ success: false, message: "Only Pending or Approved requests can be adjusted" });
-    }
     if (!await canAccessStation(req, request.employee.stationId)) return res.status(403).json({ success: false, message: "Access denied" });
 
-    const newEnd = new Date(returnDate);
-    if (newEnd < new Date(request.startDate)) return res.status(422).json({ success: false, message: "Return date must be after start date" });
-
-    const newDays = await calcWorkingDays(request.leaveType, new Date(request.startDate), newEnd, request.employee.stationId, request.isHalfDay);
-    const oldDays = request.days;
-    const diff    = oldDays - newDays; // positive = days freed up
-
-    const year = new Date(request.startDate).getFullYear();
-
-    const updated = await prisma.$transaction(async tx => {
-      const upd = await tx.leaveRequest.update({
-        where: { id },
-        data: { endDate: newEnd, days: newDays, note: note || request.note },
-      });
-      if (diff !== 0) {
-        if (request.status === "Approved") {
-          await tx.leaveBalance.update({
-            where: { employeeId_leaveTypeId_year: { employeeId: request.employeeId, leaveTypeId: request.leaveTypeId, year } },
-            data: { used: { decrement: diff } },
-          });
-        } else {
-          await tx.leaveBalance.update({
-            where: { employeeId_leaveTypeId_year: { employeeId: request.employeeId, leaveTypeId: request.leaveTypeId, year } },
-            data: { pending: { decrement: diff } },
-          });
-        }
-      }
-      return upd;
-    });
-
-    // Notify employee
-    if (request.employee?.userId) {
-      const ref = request.leaveRef || id.slice(-8).toUpperCase();
-      await notify(request.employee.userId, {
-        type: "leave_adjusted",
-        title: "Leave Days Adjusted",
-        message: `Your leave ${ref} has been adjusted from ${oldDays} to ${newDays} day(s). Return date: ${returnDate}.${note ? ` Note: ${note}` : ""}`,
-        link: "/employee-portal/leave",
-      });
-    }
-
+    const updated = await adjustLeaveRequestCore(id, { returnDate, note });
     res.json({ success: true, message: "Leave request adjusted", data: updated });
-  } catch (err) { next(err); }
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ success: false, message: err.message });
+    next(err);
+  }
 }
 
 // ── Leave adjustment (HR manually adjusts balance) ─────────────────────────────
@@ -747,4 +863,10 @@ module.exports = {
   listLeaveRequests, submitLeaveRequest, getLeaveRequest,
   approveLeaveRequest, cancelLeaveRequest, adjustLeaveRequest,
   exportLeaves, getLeaveSlip,
+  // Shared with hrSelfController.js so the self-service leave path uses the
+  // exact same weekend/holiday exclusion rules, and the exact same
+  // cancel/adjust business rules, as the HR/manager-initiated path instead
+  // of maintaining its own divergent copy.
+  calcWorkingDays, buildHolidaySet, isCountedLeaveDay,
+  cancelLeaveRequestCore, adjustLeaveRequestCore,
 };

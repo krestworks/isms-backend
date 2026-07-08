@@ -528,6 +528,10 @@ async function main() {
           status: u.status,
           isEmployee: u.isEmployee,
           accountId: belongsToAccount ? account.id : undefined,
+          // Seed/bootstrap accounts don't go through the real invite flow —
+          // treat them as pre-verified so login isn't blocked on email
+          // verification (see authController.login's EMAIL_NOT_VERIFIED gate).
+          emailVerifiedAt: new Date(),
         },
       });
       console.log(`  Created: ${u.email}`);
@@ -535,6 +539,7 @@ async function main() {
       const updateData = { activeRole: u.activeRole, isEmployee: u.isEmployee };
       if (belongsToAccount && !user.accountId) updateData.accountId = account.id;
       if (!user.phone && u.phone) updateData.phone = u.phone;
+      if (!user.emailVerifiedAt) updateData.emailVerifiedAt = new Date();
       console.log(`  Exists:  ${u.email} (updating)`);
       user = await prisma.user.update({
         where: { id: user.id },

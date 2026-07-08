@@ -5,10 +5,14 @@
  */
 
 const { app, request, resetTestDb } = require("./helpers");
+const { PrismaClient } = require("@prisma/client");
+const prisma = new PrismaClient();
 
 beforeAll(async () => {
   await resetTestDb();
 }, 120_000);
+
+afterAll(async () => { await prisma.$disconnect(); });
 
 // ── 1. Login ──────────────────────────────────────────────────────────────────
 
@@ -366,6 +370,471 @@ describe("Invite activation flow", () => {
       .send({ token: "sometoken", password: "abc" });
 
     expect(res.status).toBe(422);
+  });
+});
+
+// ── 7b. Standalone email verification (direct-password accounts) ──────────────
+
+describe("Standalone email verification flow", () => {
+  let adminToken;
+  let verifyToken;
+
+  beforeAll(async () => {
+    const login = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "admin@isms.co.ke", password: "Admin@1234" });
+    adminToken = login.body.data.accessToken;
+  });
+
+  test("a directly-created (no invite) user cannot log in until verified", async () => {
+    const createRes = await request(app)
+      .post("/api/v1/users")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({
+        email: "directpw.test@isms.co.ke",
+        name: "Direct Password Test",
+        password: "DirectPw@123",
+        activeRole: "Employee",
+      });
+    expect(createRes.status).toBe(201);
+    expect(createRes.body.dev_verify_link).toBeDefined();
+    verifyToken = createRes.body.dev_verify_link.split("token=")[1];
+
+    const loginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "directpw.test@isms.co.ke", password: "DirectPw@123" });
+    expect(loginRes.status).toBe(403);
+    expect(loginRes.body.code).toBe("EMAIL_NOT_VERIFIED");
+  });
+
+  test("POST /verify-email/resend issues a fresh token (dev mode logs it)", async () => {
+    const res = await request(app)
+      .post("/api/v1/auth/verify-email/resend")
+      .send({ email: "directpw.test@isms.co.ke" });
+    expect(res.status).toBe(200);
+    expect(res.body.dev_email).toBeDefined();
+    // Resending issues a fresh token and invalidates the one from creation —
+    // capture it so the "verify with the real token" test below uses a live one.
+    verifyToken = res.body.dev_email.link.split("token=")[1];
+  });
+
+  test("POST /verify-email/resend for an unknown or already-verified email still returns 200 (no enumeration)", async () => {
+    const res = await request(app)
+      .post("/api/v1/auth/verify-email/resend")
+      .send({ email: "nobody-at-all@isms.co.ke" });
+    expect(res.status).toBe(200);
+    expect(res.body.dev_email).toBeUndefined();
+  });
+
+  test("POST /verify-email with a bogus token is rejected", async () => {
+    const res = await request(app)
+      .post("/api/v1/auth/verify-email")
+      .send({ token: "not-a-real-token" });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("INVALID_VERIFY_TOKEN");
+  });
+
+  test("POST /verify-email with the real token verifies, and login now succeeds", async () => {
+    expect(verifyToken).toBeDefined();
+    const verifyRes = await request(app)
+      .post("/api/v1/auth/verify-email")
+      .send({ token: verifyToken });
+    expect(verifyRes.status).toBe(200);
+
+    const loginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "directpw.test@isms.co.ke", password: "DirectPw@123" });
+    expect(loginRes.status).toBe(200);
+    expect(loginRes.body.data.accessToken).toBeDefined();
+  });
+});
+
+// ── 7c. Login OTP (per-role, admin-configurable) ───────────────────────────────
+
+describe("Login OTP flow", () => {
+  let adminToken;
+  let attendantRoleId;
+
+  beforeAll(async () => {
+    const login = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "admin@isms.co.ke", password: "Admin@1234" });
+    adminToken = login.body.data.accessToken;
+
+    const roles = await request(app)
+      .get("/api/v1/permissions/roles")
+      .set("Authorization", `Bearer ${adminToken}`);
+    attendantRoleId = roles.body.data.find(r => r.name === "Attendant").id;
+  });
+
+  afterAll(async () => {
+    // Restore the default so this doesn't leak into other test files.
+    await request(app)
+      .put(`/api/v1/permissions/roles/${attendantRoleId}`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ requiresOtpLogin: false });
+  });
+
+  test("roles default to requiresOtpLogin: false", async () => {
+    const roles = await request(app)
+      .get("/api/v1/permissions/roles")
+      .set("Authorization", `Bearer ${adminToken}`);
+    const attendant = roles.body.data.find(r => r.name === "Attendant");
+    expect(attendant.requiresOtpLogin).toBe(false);
+  });
+
+  test("Admin can flip requiresOtpLogin on for a role", async () => {
+    const res = await request(app)
+      .put(`/api/v1/permissions/roles/${attendantRoleId}`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ requiresOtpLogin: true });
+    expect(res.status).toBe(200);
+    expect(res.body.data.requiresOtpLogin).toBe(true);
+  });
+
+  test("logging in as a user whose role requires OTP returns a challenge instead of tokens", async () => {
+    const res = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+    expect(res.status).toBe(200);
+    expect(res.body.requiresOtp).toBe(true);
+    expect(res.body.data.otpChallenge).toBeDefined();
+    expect(res.body.data.dev_otp).toMatch(/^\d{6}$/);
+    expect(res.body.data.accessToken).toBeUndefined();
+  });
+
+  test("wrong OTP is rejected", async () => {
+    const loginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+    const { otpChallenge } = loginRes.body.data;
+
+    const res = await request(app)
+      .post("/api/v1/auth/login/otp")
+      .send({ otpChallenge, otp: "000000" });
+    expect(res.status).toBe(401);
+  });
+
+  test("correct OTP completes login and issues real tokens", async () => {
+    const loginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+    const { otpChallenge, dev_otp } = loginRes.body.data;
+
+    const res = await request(app)
+      .post("/api/v1/auth/login/otp")
+      .send({ otpChallenge, otp: dev_otp });
+    expect(res.status).toBe(200);
+    expect(res.body.data.accessToken).toBeDefined();
+    expect(res.body.data.user.activeRole).toBe("Attendant");
+  });
+
+  test("an already-used OTP cannot be replayed", async () => {
+    const loginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+    const { otpChallenge, dev_otp } = loginRes.body.data;
+
+    const first = await request(app).post("/api/v1/auth/login/otp").send({ otpChallenge, otp: dev_otp });
+    expect(first.status).toBe(200);
+
+    const replay = await request(app).post("/api/v1/auth/login/otp").send({ otpChallenge, otp: dev_otp });
+    expect(replay.status).toBe(401);
+  });
+
+  test("once turned back off, login for that role returns tokens directly again", async () => {
+    await request(app)
+      .put(`/api/v1/permissions/roles/${attendantRoleId}`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ requiresOtpLogin: false });
+
+    const res = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+    expect(res.status).toBe(200);
+    expect(res.body.requiresOtp).toBeUndefined();
+    expect(res.body.data.accessToken).toBeDefined();
+  });
+
+  test("login OTP is delivered by email, not SMS — dev_email present, dev_sms absent", async () => {
+    await request(app)
+      .put(`/api/v1/permissions/roles/${attendantRoleId}`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ requiresOtpLogin: true });
+
+    const res = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+    expect(res.body.data.dev_email).toBeDefined();
+    expect(res.body.data.dev_sms).toBeUndefined();
+
+    await request(app)
+      .put(`/api/v1/permissions/roles/${attendantRoleId}`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ requiresOtpLogin: false });
+  });
+});
+
+// ── 7d. Trust this device — skips OTP on a future login from the same client ───
+
+describe("Trusted device — skips login OTP", () => {
+  let adminToken, attendantRoleId;
+  const agent = request.agent(app); // persists cookies (trusted_device) across requests
+
+  beforeAll(async () => {
+    const login = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "admin@isms.co.ke", password: "Admin@1234" });
+    adminToken = login.body.data.accessToken;
+
+    const roles = await request(app)
+      .get("/api/v1/permissions/roles")
+      .set("Authorization", `Bearer ${adminToken}`);
+    attendantRoleId = roles.body.data.find(r => r.name === "Attendant").id;
+
+    await request(app)
+      .put(`/api/v1/permissions/roles/${attendantRoleId}`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ requiresOtpLogin: true });
+  });
+
+  afterAll(async () => {
+    await request(app)
+      .put(`/api/v1/permissions/roles/${attendantRoleId}`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ requiresOtpLogin: false });
+  });
+
+  test("completing OTP with trustDevice:true sets a trusted_device cookie", async () => {
+    const loginRes = await agent
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+    const { otpChallenge, dev_otp } = loginRes.body.data;
+
+    const otpRes = await agent
+      .post("/api/v1/auth/login/otp")
+      .send({ otpChallenge, otp: dev_otp, trustDevice: true });
+    expect(otpRes.status).toBe(200);
+    expect(otpRes.headers["set-cookie"].some(c => c.startsWith("trusted_device="))).toBe(true);
+  });
+
+  test("a later login from the same (trusted) client skips the OTP challenge", async () => {
+    const res = await agent
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+    expect(res.status).toBe(200);
+    expect(res.body.requiresOtp).toBeUndefined();
+    expect(res.body.data.accessToken).toBeDefined();
+  });
+
+  test("a client without the trusted_device cookie still gets challenged", async () => {
+    const res = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+    expect(res.status).toBe(200);
+    expect(res.body.requiresOtp).toBe(true);
+  });
+});
+
+// ── 7e. Quick-unlock PIN (POS lock screen) ──────────────────────────────────────
+
+describe("Quick-unlock PIN", () => {
+  let token;
+
+  beforeAll(async () => {
+    const login = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "manager@isms.co.ke", password: "Manager@1234" });
+    token = login.body.data.accessToken;
+  });
+
+  test("verifying a PIN before one is set returns NO_PIN_SET", async () => {
+    const res = await request(app)
+      .post("/api/v1/auth/pin/verify")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ pin: "1234" });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("NO_PIN_SET");
+  });
+
+  test("setting a PIN requires the current password", async () => {
+    const res = await request(app)
+      .put("/api/v1/auth/pin")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ pin: "4321" });
+    expect(res.status).toBe(422);
+  });
+
+  test("setting a PIN with the wrong password is rejected", async () => {
+    const res = await request(app)
+      .put("/api/v1/auth/pin")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ pin: "4321", currentPassword: "WrongPass" });
+    expect(res.status).toBe(400);
+  });
+
+  test("sets a PIN, then verifies with it", async () => {
+    const setRes = await request(app)
+      .put("/api/v1/auth/pin")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ pin: "4321", currentPassword: "Manager@1234" });
+    expect(setRes.status).toBe(200);
+
+    const wrong = await request(app)
+      .post("/api/v1/auth/pin/verify")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ pin: "0000" });
+    expect(wrong.status).toBe(401);
+
+    const right = await request(app)
+      .post("/api/v1/auth/pin/verify")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ pin: "4321" });
+    expect(right.status).toBe(200);
+  });
+
+  test("clearing the PIN removes it", async () => {
+    const clearRes = await request(app)
+      .delete("/api/v1/auth/pin")
+      .set("Authorization", `Bearer ${token}`);
+    expect(clearRes.status).toBe(200);
+
+    const verifyRes = await request(app)
+      .post("/api/v1/auth/pin/verify")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ pin: "4321" });
+    expect(verifyRes.status).toBe(409);
+  });
+});
+
+// ── 7f. Active sessions (self-service) + admin force logout ────────────────────
+
+describe("Active sessions & force logout", () => {
+  test("GET /auth/sessions lists the current session, flagged as current", async () => {
+    const agent = request.agent(app);
+    const loginRes = await agent
+      .post("/api/v1/auth/login")
+      .send({ email: "manager@isms.co.ke", password: "Manager@1234" });
+    const token = loginRes.body.data.accessToken;
+
+    const res = await agent
+      .get("/api/v1/auth/sessions")
+      .set("Authorization", `Bearer ${token}`);
+    expect(res.status).toBe(200);
+    expect(res.body.data.length).toBeGreaterThan(0);
+    expect(res.body.data.some(s => s.current)).toBe(true);
+  });
+
+  test("a user cannot revoke another user's session", async () => {
+    const loginA = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "manager@isms.co.ke", password: "Manager@1234" });
+    const loginB = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+
+    const sessionsB = await request(app)
+      .get("/api/v1/auth/sessions")
+      .set("Authorization", `Bearer ${loginB.body.data.accessToken}`);
+    const targetId = sessionsB.body.data[0].id;
+
+    const res = await request(app)
+      .delete(`/api/v1/auth/sessions/${targetId}`)
+      .set("Authorization", `Bearer ${loginA.body.data.accessToken}`);
+    expect(res.status).toBe(404);
+  });
+
+  test("Admin force-logout revokes every active session for a user", async () => {
+    const adminLogin = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "admin@isms.co.ke", password: "Admin@1234" });
+    const adminToken = adminLogin.body.data.accessToken;
+
+    const targetLoginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+    const targetCookie = targetLoginRes.headers["set-cookie"];
+    const targetUserId = targetLoginRes.body.data.user.id;
+
+    const forceRes = await request(app)
+      .delete(`/api/v1/users/${targetUserId}/sessions`)
+      .set("Authorization", `Bearer ${adminToken}`);
+    expect(forceRes.status).toBe(200);
+
+    // The now-revoked refresh cookie can no longer mint a fresh access token.
+    const refreshRes = await request(app)
+      .post("/api/v1/auth/refresh")
+      .set("Cookie", targetCookie);
+    expect(refreshRes.status).toBe(401);
+  });
+});
+
+// ── 7g. Refresh-token rotation: reuse grace window & absolute session cap ──────
+
+describe("Refresh rotation — reuse grace window & absolute session cap", () => {
+  test("two near-simultaneous refreshes with the same token both succeed (race, not theft)", async () => {
+    const loginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "manager@isms.co.ke", password: "Manager@1234" });
+    const cookie = loginRes.headers["set-cookie"];
+
+    const [first, second] = await Promise.all([
+      request(app).post("/api/v1/auth/refresh").set("Cookie", cookie),
+      request(app).post("/api/v1/auth/refresh").set("Cookie", cookie),
+    ]);
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+  });
+
+  test("reusing a rotated token well after the grace window revokes every session", async () => {
+    const loginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "manager@isms.co.ke", password: "Manager@1234" });
+    const cookie = loginRes.headers["set-cookie"];
+
+    const first = await request(app).post("/api/v1/auth/refresh").set("Cookie", cookie);
+    expect(first.status).toBe(200);
+
+    // Backdate the parent token's rotatedAt past the grace window to simulate
+    // a real replay (an attacker presenting a token long after it was rotated
+    // out), rather than a legitimate concurrent-request race.
+    const rawOld = cookie[0].split(";")[0].split("=")[1];
+    const crypto = require("crypto");
+    const oldHash = crypto.createHash("sha256").update(rawOld).digest("hex");
+    await prisma.refreshToken.update({
+      where: { tokenHash: oldHash },
+      data: { rotatedAt: new Date(Date.now() - 60_000) },
+    });
+
+    const replay = await request(app).post("/api/v1/auth/refresh").set("Cookie", cookie);
+    expect(replay.status).toBe(401);
+    expect(replay.body.code).toBe("TOKEN_REUSE");
+
+    // Confirm the blast radius — the second (legitimately rotated) child token
+    // from the first refresh above is now revoked too.
+    const rawNew = first.headers["set-cookie"][0].split(";")[0].split("=")[1];
+    const newHash = crypto.createHash("sha256").update(rawNew).digest("hex");
+    const child = await prisma.refreshToken.findUnique({ where: { tokenHash: newHash } });
+    expect(child.revoked).toBe(true);
+  });
+
+  test("a session past the absolute lifetime cap is rejected even though it hasn't expired", async () => {
+    const loginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "manager@isms.co.ke", password: "Manager@1234" });
+    const cookie = loginRes.headers["set-cookie"];
+
+    const raw = cookie[0].split(";")[0].split("=")[1];
+    const crypto = require("crypto");
+    const hash = crypto.createHash("sha256").update(raw).digest("hex");
+    await prisma.refreshToken.update({
+      where: { tokenHash: hash },
+      data: { sessionCreatedAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000) },
+    });
+
+    const res = await request(app).post("/api/v1/auth/refresh").set("Cookie", cookie);
+    expect(res.status).toBe(401);
+    expect(res.body.code).toBe("SESSION_MAX_AGE");
   });
 });
 

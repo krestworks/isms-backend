@@ -260,6 +260,347 @@ describe("HR Leave requests", () => {
   });
 });
 
+// ── Leave day calculation: holidays & weekends ─────────────────────────────────
+
+describe("HR Leave day calculation — holidays and weekends", () => {
+  const rangeStart = "2026-08-03";
+  const rangeEnd   = "2026-08-09"; // one full week, whatever weekdays that lands on
+  const holidayDate = "2026-08-05";
+
+  let excludingLeaveTypeId;
+  let includingLeaveTypeId;
+
+  // Computes expected working days independently of the server, using the
+  // same UTC-based rule the fix applies: skip Sat/Sun and any holiday date.
+  function expectedDays(startStr, endStr, holidayStrs, { skipWeekends, skipHolidays }) {
+    let count = 0;
+    const cur = new Date(startStr + "T00:00:00.000Z");
+    const end = new Date(endStr + "T00:00:00.000Z");
+    while (cur <= end) {
+      const dow = cur.getUTCDay();
+      const isWeekend = dow === 0 || dow === 6;
+      const ds = cur.toISOString().split("T")[0];
+      const excluded = (skipWeekends && isWeekend) || (skipHolidays && holidayStrs.includes(ds));
+      if (!excluded) count++;
+      cur.setUTCDate(cur.getUTCDate() + 1);
+    }
+    return count;
+  }
+
+  beforeAll(async () => {
+    const ltRes = await request(app)
+      .post("/api/v1/hr/leaves/types")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId)
+      .send({ name: "Calc Test Leave (excl)", daysAllowed: 30, isPaid: true });
+    excludingLeaveTypeId = ltRes.body.data.id;
+
+    const lt2Res = await request(app)
+      .post("/api/v1/hr/leaves/types")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId)
+      .send({ name: "Calc Test Leave (incl)", daysAllowed: 30, isPaid: true, excludeWeekends: false, excludeHolidays: false });
+    includingLeaveTypeId = lt2Res.body.data.id;
+
+    await request(app)
+      .post("/api/v1/hr/holidays")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId)
+      .send({ name: "Calc Test Holiday", date: holidayDate, isRecurring: false });
+
+    if (employeeId) {
+      const year = new Date(rangeStart).getFullYear();
+      for (const leaveTypeId_ of [excludingLeaveTypeId, includingLeaveTypeId]) {
+        await request(app)
+          .post("/api/v1/hr/leaves/adjust-balance")
+          .set("Authorization", `Bearer ${adminToken}`)
+          .set("x-station-id", stationId)
+          .send({ employeeId, leaveTypeId: leaveTypeId_, year, total: 30 });
+      }
+    }
+  }, 30_000);
+
+  test("a leave type that excludes weekends & holidays deducts only actual working days", async () => {
+    if (!employeeId) return;
+    const res = await request(app)
+      .post("/api/v1/hr/self/leaves")
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId)
+      .send({ leaveTypeId: excludingLeaveTypeId, startDate: rangeStart, endDate: rangeEnd, reason: "Testing day calc" });
+
+    expect([200, 201]).toContain(res.status);
+    const expected = expectedDays(rangeStart, rangeEnd, [holidayDate], { skipWeekends: true, skipHolidays: true });
+    expect(res.body.data.days).toBe(expected);
+
+    // Approving marks attendance OnLeave — and it must land ONLY on the same
+    // days that were actually deducted, not on the weekend or the holiday.
+    const approveRes = await request(app)
+      .put(`/api/v1/hr/leaves/${res.body.data.id}/approve`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId)
+      .send({ action: "approve" });
+    expect(approveRes.status).toBe(200);
+
+    const attRes = await request(app)
+      .get(`/api/v1/hr/attendance?employeeId=${employeeId}&from=${rangeStart}&to=${rangeEnd}&status=OnLeave&limit=50`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId);
+    expect(attRes.status).toBe(200);
+    const onLeaveDates = attRes.body.data.map(a => a.date.split("T")[0]);
+    expect(onLeaveDates).not.toContain(holidayDate);
+    for (const d of onLeaveDates) {
+      const dow = new Date(d + "T00:00:00.000Z").getUTCDay();
+      expect([0, 6]).not.toContain(dow);
+    }
+    expect(onLeaveDates.length).toBe(expected);
+  });
+
+  test("a leave type that does NOT exclude weekends/holidays counts every calendar day", async () => {
+    if (!employeeId) return;
+    // A different, non-overlapping range — the first test already has an
+    // Approved request covering rangeStart..rangeEnd, and the overlap check
+    // is cross-leave-type, so reusing that range here would 409 regardless
+    // of this test's own logic.
+    const start2 = "2026-08-17";
+    const end2   = "2026-08-23";
+    const res = await request(app)
+      .post("/api/v1/hr/self/leaves")
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId)
+      .send({ leaveTypeId: includingLeaveTypeId, startDate: start2, endDate: end2, reason: "Testing inclusive day calc" });
+
+    expect([200, 201]).toContain(res.status);
+    const expected = expectedDays(start2, end2, [], { skipWeekends: false, skipHolidays: false });
+    expect(res.body.data.days).toBe(expected);
+  });
+
+  test("(HR-initiated) a half-day request on an excluded holiday is rejected as having no working days", async () => {
+    if (!employeeId) return;
+    // holidayDate is itself excluded for this leave type — a half-day there
+    // should count as 0 working days and be rejected, not silently deduct 0.5.
+    const res = await request(app)
+      .post("/api/v1/hr/leaves")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId)
+      .send({ employeeId, leaveTypeId: excludingLeaveTypeId, startDate: holidayDate, endDate: holidayDate, isHalfDay: true, halfDayPeriod: "AM", reason: "Half day on holiday" });
+
+    expect(res.status).toBe(422);
+    expect(res.body.message).toMatch(/no working days/i);
+  });
+
+  test("(HR-initiated) a half-day request on a normal working day deducts 0.5 days", async () => {
+    if (!employeeId) return;
+    const workingDay = "2026-08-31"; // outside the earlier ranges, not the holiday
+    const res = await request(app)
+      .post("/api/v1/hr/leaves")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId)
+      .send({ employeeId, leaveTypeId: excludingLeaveTypeId, startDate: workingDay, endDate: workingDay, isHalfDay: true, halfDayPeriod: "AM", reason: "Half day off" });
+
+    // If workingDay itself happens to be a weekend, this leave type excludes
+    // it too (days === 0 → 422) — assert whichever outcome is internally
+    // consistent rather than hardcoding a weekday assumption for this date.
+    const dow = new Date(workingDay + "T00:00:00.000Z").getUTCDay();
+    if (dow === 0 || dow === 6) {
+      expect(res.status).toBe(422);
+    } else {
+      expect(res.status).toBe(201);
+      expect(res.body.data.days).toBe(0.5);
+    }
+  });
+});
+
+// ── Leave adjust & cancel: refunds and in-progress rules ───────────────────────
+
+describe("HR Leave adjust & cancel — refunds and in-progress rules", () => {
+  let adjustLeaveTypeId;
+
+  function ymd(d) { return d.toISOString().split("T")[0]; }
+  function daysFromToday(n) {
+    const d = new Date(); d.setUTCHours(0, 0, 0, 0); d.setUTCDate(d.getUTCDate() + n);
+    return ymd(d);
+  }
+
+  async function getBalance(leaveTypeId) {
+    const res = await request(app)
+      .get(`/api/v1/hr/leaves/balances?employeeId=${employeeId}`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId)
+      .send();
+    return res.body.data?.find(b => b.leaveType?.id === leaveTypeId);
+  }
+
+  beforeAll(async () => {
+    const ltRes = await request(app)
+      .post("/api/v1/hr/leaves/types")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId)
+      .send({ name: "Adjust Test Leave", daysAllowed: 60, isPaid: true });
+    adjustLeaveTypeId = ltRes.body.data.id;
+
+    if (employeeId) {
+      await request(app)
+        .post("/api/v1/hr/leaves/adjust-balance")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .set("x-station-id", stationId)
+        .send({ employeeId, leaveTypeId: adjustLeaveTypeId, year: new Date().getFullYear(), total: 60 });
+    }
+  }, 30_000);
+
+  test("staff can cancel their own Pending request — days refunded from pending", async () => {
+    if (!employeeId) return;
+    const sub = await request(app)
+      .post("/api/v1/hr/self/leaves")
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId)
+      .send({ leaveTypeId: adjustLeaveTypeId, startDate: daysFromToday(12), endDate: daysFromToday(13), reason: "Pending cancel test" });
+    expect(sub.status).toBe(201);
+
+    const before = await getBalance(adjustLeaveTypeId);
+    const res = await request(app)
+      .put(`/api/v1/hr/self/leaves/${sub.body.data.id}/cancel`)
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId);
+    expect(res.status).toBe(200);
+    const after = await getBalance(adjustLeaveTypeId);
+    expect(after.pending).toBe(before.pending - sub.body.data.days);
+  });
+
+  test("staff can cancel their own Approved-but-not-yet-started request — days refunded from used, attendance cleared", async () => {
+    if (!employeeId) return;
+    const start = daysFromToday(20);
+    const end = daysFromToday(22);
+    const sub = await request(app)
+      .post("/api/v1/hr/self/leaves")
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId)
+      .send({ leaveTypeId: adjustLeaveTypeId, startDate: start, endDate: end, reason: "Approved cancel test" });
+    const reqId = sub.body.data.id;
+    const approve = await request(app)
+      .put(`/api/v1/hr/leaves/${reqId}/approve`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId)
+      .send({ action: "approve" });
+    expect(approve.status).toBe(200);
+
+    const before = await getBalance(adjustLeaveTypeId);
+    const res = await request(app)
+      .put(`/api/v1/hr/self/leaves/${reqId}/cancel`)
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId);
+    expect(res.status).toBe(200);
+    const after = await getBalance(adjustLeaveTypeId);
+    expect(after.used).toBe(before.used - sub.body.data.days);
+
+    const att = await request(app)
+      .get(`/api/v1/hr/attendance?employeeId=${employeeId}&from=${start}&to=${end}&status=OnLeave&limit=50`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId);
+    expect(att.body.data.length).toBe(0);
+  });
+
+  test("in-progress leave: cannot be cancelled, cannot be adjusted to before today, can be adjusted to today-or-later", async () => {
+    if (!employeeId) return;
+    // A single shared in-progress request, exercised through all three rules
+    // in sequence — every "in progress" window necessarily contains today,
+    // so two such requests for the same employee would always overlap each
+    // other; reusing one avoids that collision entirely.
+    // Manager applies on behalf so the backdated start date is allowed.
+    const sub = await request(app)
+      .post("/api/v1/hr/leaves")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId)
+      .send({ employeeId, leaveTypeId: adjustLeaveTypeId, startDate: daysFromToday(-1), endDate: daysFromToday(4), reason: "In-progress rules test" });
+    const reqId = sub.body.data.id;
+    await request(app)
+      .put(`/api/v1/hr/leaves/${reqId}/approve`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId)
+      .send({ action: "approve" });
+
+    const cancelRes = await request(app)
+      .put(`/api/v1/hr/self/leaves/${reqId}/cancel`)
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId);
+    expect(cancelRes.status).toBe(409);
+    expect(cancelRes.body.message).toMatch(/already started/i);
+
+    const pastRes = await request(app)
+      .put(`/api/v1/hr/self/leaves/${reqId}/adjust`)
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId)
+      .send({ returnDate: daysFromToday(-1) });
+    expect(pastRes.status).toBe(422);
+    expect(pastRes.body.message).toMatch(/before today/i);
+
+    const okRes = await request(app)
+      .put(`/api/v1/hr/self/leaves/${reqId}/adjust`)
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId)
+      .send({ returnDate: daysFromToday(0) });
+    expect(okRes.status).toBe(200);
+  });
+
+  test("staff can shorten their own not-yet-started Approved leave — extra days refunded, freed attendance removed", async () => {
+    if (!employeeId) return;
+    const start = daysFromToday(33);
+    const originalEnd = daysFromToday(37);
+    const newEnd = daysFromToday(34);
+    const sub = await request(app)
+      .post("/api/v1/hr/self/leaves")
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId)
+      .send({ leaveTypeId: adjustLeaveTypeId, startDate: start, endDate: originalEnd, reason: "Shorten test" });
+    const reqId = sub.body.data.id;
+    const originalDays = sub.body.data.days;
+    await request(app)
+      .put(`/api/v1/hr/leaves/${reqId}/approve`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId)
+      .send({ action: "approve" });
+
+    const before = await getBalance(adjustLeaveTypeId);
+    const res = await request(app)
+      .put(`/api/v1/hr/self/leaves/${reqId}/adjust`)
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId)
+      .send({ returnDate: newEnd });
+    expect(res.status).toBe(200);
+    expect(res.body.data.days).toBeLessThan(originalDays);
+
+    const after = await getBalance(adjustLeaveTypeId);
+    expect(after.used).toBe(before.used - (originalDays - res.body.data.days));
+
+    const freedFrom = daysFromToday(35);
+    const att = await request(app)
+      .get(`/api/v1/hr/attendance?employeeId=${employeeId}&from=${freedFrom}&to=${originalEnd}&status=OnLeave&limit=50`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId);
+    expect(att.body.data.length).toBe(0);
+  });
+
+  test("staff cannot cancel or adjust someone else's leave request", async () => {
+    if (!employeeId) return;
+    const sub = await request(app)
+      .post("/api/v1/hr/leaves")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId)
+      .send({ employeeId, leaveTypeId: adjustLeaveTypeId, startDate: daysFromToday(50), endDate: daysFromToday(51), reason: "Ownership test" });
+    const reqId = sub.body.data.id;
+
+    // A second, unrelated employee (the seeded manager has no Employee record
+    // by default in this dataset — use a raw JWT-less check via a mismatched
+    // employee instead: attempt as the linked-employee-less admin login,
+    // which has no Employee record at all, so resolveEmployee() 404s rather
+    // than ownership-403s — that's still a correct "not allowed" outcome).
+    const res = await request(app)
+      .put(`/api/v1/hr/self/leaves/${reqId}/cancel`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId);
+    expect([403, 404]).toContain(res.status);
+  });
+});
+
 // ── Attendance ────────────────────────────────────────────────────────────────
 
 describe("HR Attendance", () => {

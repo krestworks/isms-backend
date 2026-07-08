@@ -3,6 +3,7 @@
 // Requires only authentication (JWT). No hr.* permission codes needed.
 // Each function scopes itself to the caller's own Employee record via userId.
 const prisma = require("../config/prisma");
+const { calcWorkingDays, cancelLeaveRequestCore, adjustLeaveRequestCore } = require("./hrLeavesController");
 
 const EMPLOYEE_INCLUDE = {
   user: { select: { id: true, name: true, email: true, phone: true, activeRole: true, status: true } },
@@ -216,16 +217,15 @@ async function submitLeave(req, res, next) {
     const end   = new Date(endDate);
     if (end < start) return res.status(422).json({ success: false, message: "endDate must be on or after startDate" });
 
-    let days = 0;
-    const cursor = new Date(start);
-    while (cursor <= end) {
-      const dow = cursor.getDay();
-      if (dow !== 0 && dow !== 6) days++;
-      cursor.setDate(cursor.getDate() + 1);
-    }
-
     const leaveType = await prisma.leaveType.findUnique({ where: { id: leaveTypeId } });
     if (!leaveType || !leaveType.isActive) return res.status(404).json({ success: false, message: "Leave type not found or inactive" });
+
+    // Same weekend/holiday exclusion rules as the HR/manager-initiated path
+    // (hrLeavesController.submitLeaveRequest) — this used to be a hardcoded
+    // "skip Sat/Sun, never skip holidays" copy that ignored the leave type's
+    // own excludeWeekends/excludeHolidays policy entirely.
+    const days = await calcWorkingDays(leaveType, start, end, emp.stationId, false);
+    if (days === 0) return res.status(422).json({ success: false, message: "The selected date range contains no working days" });
 
     const year = start.getFullYear();
     const balance = await prisma.leaveBalance.findUnique({
@@ -264,6 +264,12 @@ async function submitLeave(req, res, next) {
 
 // ── PUT /hr/self/leaves/:id/cancel ───────────────────────────────────────────
 
+// Cancel your own leave request — a Pending request any time, or an Approved
+// request only if it hasn't started yet (days refunded either way). Once a
+// leave is under way, use adjustLeave to set an earlier return date instead
+// — cancelLeaveRequestCore() enforces this and refunds the balance; shared
+// with the HR/manager route (hrLeavesController.cancelLeaveRequest) so both
+// paths agree on the rules.
 async function cancelLeave(req, res, next) {
   try {
     const emp = await resolveEmployee(req.user.sub);
@@ -272,18 +278,35 @@ async function cancelLeave(req, res, next) {
     const request = await prisma.leaveRequest.findUnique({ where: { id: req.params.id } });
     if (!request) return res.status(404).json({ success: false, message: "Leave request not found" });
     if (request.employeeId !== emp.id) return res.status(403).json({ success: false, message: "Not your leave request" });
-    if (request.status !== "Pending") return res.status(409).json({ success: false, message: "Only pending requests can be cancelled" });
 
-    await prisma.$transaction([
-      prisma.leaveRequest.update({ where: { id: request.id }, data: { status: "Cancelled" } }),
-      prisma.leaveBalance.update({
-        where: { employeeId_leaveTypeId_year: { employeeId: emp.id, leaveTypeId: request.leaveTypeId, year: new Date(request.startDate).getFullYear() } },
-        data: { pending: { decrement: request.days } },
-      }),
-    ]);
-
+    await cancelLeaveRequestCore(request.id);
     res.json({ success: true, message: "Leave request cancelled" });
-  } catch (err) { next(err); }
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ success: false, message: err.message });
+    next(err);
+  }
+}
+
+// Adjust your own leave request's return date — shorten it (days refunded)
+// any time before it's over, or extend it (subject to balance availability).
+// Once the leave is in progress, the new return date can't be before today.
+// Shared core with the HR/manager route so both agree on the rules.
+async function adjustLeave(req, res, next) {
+  try {
+    const emp = await resolveEmployee(req.user.sub);
+    if (!emp) return res.status(404).json({ success: false, message: "No employee record linked to your account" });
+
+    const request = await prisma.leaveRequest.findUnique({ where: { id: req.params.id } });
+    if (!request) return res.status(404).json({ success: false, message: "Leave request not found" });
+    if (request.employeeId !== emp.id) return res.status(403).json({ success: false, message: "Not your leave request" });
+
+    const { returnDate, note } = req.body;
+    const updated = await adjustLeaveRequestCore(request.id, { returnDate, note });
+    res.json({ success: true, message: "Leave request adjusted", data: updated });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ success: false, message: err.message });
+    next(err);
+  }
 }
 
 // ── GET /hr/self/shifts ───────────────────────────────────────────────────────
@@ -468,7 +491,7 @@ async function clearNotifications(req, res, next) {
 module.exports = {
   getMe,
   getMyAttendance, checkIn, checkOut,
-  getMyLeaves, getLeaveTypes, getMyLeaveBalances, submitLeave, cancelLeave,
+  getMyLeaves, getLeaveTypes, getMyLeaveBalances, submitLeave, cancelLeave, adjustLeave,
   getMyShifts,
   getMyDisciplinary,
   getMyDocuments,

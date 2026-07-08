@@ -1,6 +1,9 @@
 const prisma = require("../config/prisma");
 const permissionService = require("../services/permissionService");
 const financeSync = require("../services/financeSyncService");
+const inventorySync = require("../services/inventorySyncService");
+const { sendInvoiceEmail } = require("../services/emailService");
+const { buildInvoiceHtml } = require("../utils/invoiceHtml");
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -24,6 +27,37 @@ const receiptNo = () => `L-${Date.now().toString(36).toUpperCase()}`;
 const orderNo = () => `LO-${Date.now().toString(36).toUpperCase()}`;
 const invoiceNo = () => `LINV-${Date.now().toString(36).toUpperCase()}`;
 const batchNo = () => `B-${Date.now().toString(36).toUpperCase()}`;
+
+// Central inventory sees LPG stock as one computed row per (station, size) —
+// "available cylinder count for 13kg at Main Branch" — not one row per
+// serialized cylinder, since a single physical cylinder isn't a "quantity".
+// One-way sync only (LPG -> central): pushing an edited quantity back down
+// from central inventory would mean guessing which specific cylinders to
+// create/retire, which isn't safe to do automatically, so
+// inventorySyncService.pushToSource() has no "lpg" case and silently no-ops
+// for these items — the next real cylinder mutation here will correct any
+// drift on its own.
+async function syncCylinderSizeToInventory(stationId, size) {
+  if (!stationId || !size) return;
+  const cylinders = await prisma.lpgCylinder.findMany({ where: { stationId, size } });
+  const available = cylinders.filter(c => c.status === "available");
+  const priced = available.length ? available : cylinders;
+  const avg = (key) => priced.length ? priced.reduce((s, c) => s + (c[key] || 0), 0) / priced.length : 0;
+
+  await inventorySync.syncFromSource({
+    sourceModule: "lpg",
+    sourceId: `${stationId}:${size}`,
+    stationId,
+    name: `LPG Cylinder ${size}`,
+    category: "LPG",
+    unit: "cylinders",
+    currentQty: available.length,
+    reorderLevel: 5,
+    costPrice: avg("buyingPrice"),
+    sellingPrice: avg("sellingPrice"),
+    status: "active",
+  });
+}
 
 // ── Cylinders ─────────────────────────────────────────────────────────────────
 
@@ -52,6 +86,7 @@ exports.createCylinder = async (req, res) => {
         buyingPrice: +buyingPrice, markedPrice: +markedPrice, sellingPrice: +sellingPrice,
         supplier, lastRefillDate: toISO(lastRefillDate), location }
     });
+    await syncCylinderSizeToInventory(stationId, size);
     res.status(201).json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
@@ -60,6 +95,7 @@ exports.updateCylinder = async (req, res) => {
   try {
     const { id } = req.params;
     const { serialNo, size, weight, condition, status, buyingPrice, markedPrice, sellingPrice, supplier, lastRefillDate, location } = req.body;
+    const existing = await prisma.lpgCylinder.findUnique({ where: { id } });
     const data = await prisma.lpgCylinder.update({
       where: { id },
       data: { serialNo, size, ...(weight != null && { weight: +weight }), condition, status,
@@ -68,12 +104,16 @@ exports.updateCylinder = async (req, res) => {
         ...(sellingPrice != null && { sellingPrice: +sellingPrice }),
         supplier, ...(lastRefillDate !== undefined && { lastRefillDate: toISO(lastRefillDate) }), location }
     });
+    await syncCylinderSizeToInventory(data.stationId, data.size);
+    if (existing && existing.size !== data.size) await syncCylinderSizeToInventory(existing.stationId, existing.size);
     res.json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
 async function deleteCylinderCore(id) {
+  const cylinder = await prisma.lpgCylinder.findUnique({ where: { id } });
   await prisma.lpgCylinder.delete({ where: { id } });
+  if (cylinder) await syncCylinderSizeToInventory(cylinder.stationId, cylinder.size);
   return { id };
 }
 exports.deleteCylinderCore = deleteCylinderCore;
@@ -140,6 +180,8 @@ exports.createSale = async (req, res) => {
       return [sale];
     });
 
+    await syncCylinderSizeToInventory(stationId, cylinderSize);
+
     if (paymentStatus === "paid") {
       await financeSync.postRevenue({
         stationId, module: "LPG", category: "LPG Sales",
@@ -173,6 +215,7 @@ async function voidSaleCore(saleId) {
       data: { status: "available" },
     });
   });
+  await syncCylinderSizeToInventory(sale.stationId, sale.cylinderSize);
   await financeSync.reverseRevenue({ module: "LPG", reference: sale.receiptNo });
   return prisma.lpgSale.findUnique({ where: { id: saleId } });
 }
@@ -393,6 +436,24 @@ async function deleteInvoiceCore(id) {
   return { id };
 }
 exports.deleteInvoiceCore = deleteInvoiceCore;
+
+exports.emailInvoice = async (req, res) => {
+  try {
+    const stationId = await resolveStation(req);
+    if (!stationId) return res.status(400).json({ success: false, message: "No station context" });
+    const { email, name } = req.body;
+    if (!email) return res.status(422).json({ success: false, message: "Recipient email is required" });
+
+    const inv = await prisma.lpgInvoice.findFirst({ where: { id: req.params.id, stationId } });
+    if (!inv) return res.status(404).json({ success: false, message: "Invoice not found" });
+
+    const invoiceHtml = buildInvoiceHtml({ ...inv, items: JSON.parse(inv.items || "[]") });
+    const result = await sendInvoiceEmail({ to: email, name: name || inv.client, invoiceNo: inv.invoiceNo, invoiceHtml });
+    if (result.dev) return res.json({ success: true, message: `[DEV] Invoice email logged to console for ${email}`, dev: true });
+    if (!result.sent) return res.status(500).json({ success: false, message: result.reason || "Failed to send email" });
+    res.json({ success: true, message: `Invoice emailed to ${email}` });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+};
 
 // ── Summary ───────────────────────────────────────────────────────────────────
 

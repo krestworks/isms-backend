@@ -35,6 +35,23 @@ function hashResetToken(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
+// Short-lived challenge issued after a password check succeeds for a role
+// that requires a login OTP — proves "this client already passed step 1"
+// without granting API access, since it carries no permissions and isn't
+// accepted by the normal authenticate() middleware (different purpose claim).
+function generateOtpChallengeToken(userId) {
+  return jwt.sign({ sub: userId, purpose: "login_otp" }, config.jwt.accessSecret, {
+    expiresIn: "5m",
+    issuer: "isms-api",
+  });
+}
+
+function verifyOtpChallengeToken(token) {
+  const payload = jwt.verify(token, config.jwt.accessSecret, { issuer: "isms-api" });
+  if (payload.purpose !== "login_otp") throw new Error("Invalid challenge token");
+  return payload;
+}
+
 module.exports = {
   generateAccessToken,
   generateRefreshToken,
@@ -42,4 +59,6 @@ module.exports = {
   verifyRefreshToken,
   generateResetToken,
   hashResetToken,
+  generateOtpChallengeToken,
+  verifyOtpChallengeToken,
 };

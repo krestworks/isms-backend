@@ -4,8 +4,9 @@ const bcrypt = require("bcryptjs");
 const prisma = require("../config/prisma");
 const { config } = require("../config/env");
 const { getEffectivePermissions, hasPermission, invalidateCache } = require("../services/permissionService");
-const { sendInviteEmail } = require("../services/emailService");
+const { sendInviteEmail, sendEmailVerificationEmail } = require("../services/emailService");
 const { sendSMS } = require("../services/smsService");
+const { hashResetToken } = require("../utils/jwt");
 
 // SuperAdmin is excluded from this list — Admins cannot create SuperAdmin users
 const VALID_ROLES    = ["Admin", "Manager", "LocationHead", "Accountant", "Attendant", "Employee"];
@@ -137,12 +138,17 @@ async function createUser(req, res, next) {
     let rawToken  = null;
     let userStatus = "Active";
     let hashedPw   = "";
+    let rawVerifyToken = null;
 
     if (useInvite) {
       rawToken   = generateInviteToken();
       userStatus = "Pending";
     } else {
       hashedPw = await bcrypt.hash(password, config.bcryptRounds);
+      // Direct-password accounts skip the invite link, so nothing else proves
+      // the address is real — send a standalone verification link instead.
+      // Login is blocked until it's clicked (see authController.login).
+      rawVerifyToken = crypto.randomBytes(32).toString("hex");
     }
 
     // Inherit accountId from the creating Admin's account
@@ -165,6 +171,8 @@ async function createUser(req, res, next) {
         accountId: creator?.accountId || undefined,
         inviteToken:       rawToken ? rawToken : undefined,
         inviteTokenExpiry: rawToken ? new Date(Date.now() + INVITE_TTL_MS) : undefined,
+        emailVerifyToken:       rawVerifyToken ? hashResetToken(rawVerifyToken) : undefined,
+        emailVerifyTokenExpiry: rawVerifyToken ? new Date(Date.now() + INVITE_TTL_MS) : undefined,
       },
     });
 
@@ -197,7 +205,7 @@ async function createUser(req, res, next) {
       success: true,
       message: useInvite
         ? `User created. Activation invite sent to ${email}.`
-        : "User created successfully",
+        : `User created. A verification email was sent to ${email} — they must verify it before logging in.`,
       data: await buildUserSummary(user),
     };
 
@@ -209,6 +217,11 @@ async function createUser(req, res, next) {
       }
       if (config.isDev && emailResult.dev) {
         response.dev_invite_link = emailResult.link;
+      }
+    } else {
+      const emailResult = await sendEmailVerificationEmail(email, name, rawVerifyToken);
+      if (config.isDev && emailResult.dev) {
+        response.dev_verify_link = emailResult.link;
       }
     }
 
@@ -541,4 +554,63 @@ async function bulkInviteFromHr(req, res, next) {
   }
 }
 
-module.exports = { listUsers, createUser, getUser, updateUser, assignRoles, updateUserStatus, resendInvite, bulkInviteFromHr };
+// ── GET /users/:id/sessions ───────────────────────────────────────────────────
+// Admin/Manager: view active sessions for a user they can manage.
+
+async function listUserSessions(req, res, next) {
+  try {
+    const { id } = req.params;
+    const user = await prisma.user.findUnique({ where: { id } });
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+
+    const isAdmin = await hasPermission(req.user.sub, "global", "stations.view");
+    if (!isAdmin) {
+      const caller = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { homeLocation: true } });
+      if (caller?.homeLocation !== user.homeLocation) {
+        return res.status(403).json({ success: false, message: "Access denied" });
+      }
+    }
+
+    const sessions = await prisma.refreshToken.findMany({
+      where: { userId: id, revoked: false, expiresAt: { gt: new Date() } },
+      orderBy: { createdAt: "desc" },
+      select: { id: true, ipAddress: true, userAgent: true, createdAt: true, expiresAt: true },
+    });
+
+    res.json({ success: true, data: sessions });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// ── DELETE /users/:id/sessions ────────────────────────────────────────────────
+// Admin/Manager: force logout — revokes every active session for a user (e.g. a
+// lost/compromised device, or a terminated employee's still-open shared terminal).
+
+async function forceLogoutUser(req, res, next) {
+  try {
+    const { id } = req.params;
+    const user = await prisma.user.findUnique({ where: { id } });
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+
+    const isAdmin = await hasPermission(req.user.sub, "global", "stations.view");
+    if (!isAdmin) {
+      const caller = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { homeLocation: true } });
+      if (caller?.homeLocation !== user.homeLocation) {
+        return res.status(403).json({ success: false, message: "Access denied" });
+      }
+    }
+
+    const { count } = await prisma.refreshToken.updateMany({ where: { userId: id, revoked: false }, data: { revoked: true } });
+    invalidateCache(id);
+
+    res.json({ success: true, message: `${count} active session(s) revoked` });
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = {
+  listUsers, createUser, getUser, updateUser, assignRoles, updateUserStatus, resendInvite, bulkInviteFromHr,
+  listUserSessions, forceLogoutUser,
+};

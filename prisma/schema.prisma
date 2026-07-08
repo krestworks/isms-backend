@@ -48,10 +48,11 @@ model Station {
 }
 
 model Role {
-  id          String   @id @default(cuid())
-  name        String   @unique
-  description String?
-  createdAt   DateTime @default(now())
+  id              String   @id @default(cuid())
+  name            String   @unique
+  description     String?
+  requiresOtpLogin Boolean @default(false) // admin-configurable: this role must pass a login OTP challenge
+  createdAt       DateTime @default(now())
 
   rolePermissions RolePermission[]
   userRoles       UserRole[]
@@ -128,6 +129,14 @@ model User {
   resetTokenExpiry   DateTime?
   inviteToken        String?
   inviteTokenExpiry  DateTime?
+  emailVerifiedAt        DateTime? // set once the user proves control of their email — either by completing
+                                    // the invite-accept flow, or by clicking a standalone verification link
+  emailVerifyToken       String?
+  emailVerifyTokenExpiry DateTime?
+  loginOtpHash       String?   // hashed 6-digit OTP for roles with Role.requiresOtpLogin — set after password
+                                // check passes, cleared once the OTP is confirmed
+  loginOtpExpiry     DateTime?
+  pinHash            String?   // bcrypt-hashed quick-unlock PIN for POS lock-screen (optional, self-service)
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 
@@ -136,17 +145,23 @@ model User {
   userRoles       UserRole[]
   userPermissions UserPermission[]
   refreshTokens   RefreshToken[]
+  trustedDevices  TrustedDevice[]
   employee        Employee?
   notifications   Notification[]
 }
 
 // One row per active session — supports multi-device and per-session revocation
 model RefreshToken {
-  id        String   @id @default(cuid())
-  userId    String
-  tokenHash String   @unique
-  expiresAt DateTime
-  revoked   Boolean  @default(false)
+  id               String    @id @default(cuid())
+  userId           String
+  tokenHash        String    @unique
+  expiresAt        DateTime
+  revoked          Boolean   @default(false)
+  rotatedAt        DateTime? // set instead of `revoked` when superseded by rotation — lets a short
+                              // grace window absorb legitimate concurrent-request races without
+                              // treating them as token theft (see REFRESH_REUSE_GRACE_MS)
+  sessionCreatedAt DateTime  @default(now()) // carried forward through every rotation — marks when
+                                              // this login session originally began, for an absolute cap
   ipAddress String?
   userAgent String?  @db.Text
   createdAt DateTime @default(now())
@@ -154,6 +169,22 @@ model RefreshToken {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([expiresAt])       // sweep expired tokens
+}
+
+// Devices that have completed a login-OTP challenge and been marked "trusted" —
+// skips the OTP step on subsequent logins from the same device until expiry.
+model TrustedDevice {
+  id           String   @id @default(cuid())
+  userId       String
+  tokenHash    String   @unique
+  trustedUntil DateTime
+  ipAddress    String?
+  userAgent    String?  @db.Text
+  createdAt    DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([trustedUntil])
 }
 
 // ── HR Business Setup ─────────────────────────────────────────────────────────

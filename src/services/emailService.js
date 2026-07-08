@@ -109,6 +109,123 @@ async function sendPasswordResetEmail(to, name, otp) {
   }
 }
 
+/**
+ * Send an email-ownership verification link.
+ * @param {string} to    - recipient email
+ * @param {string} name  - recipient display name
+ * @param {string} token - raw verification token
+ */
+async function sendEmailVerificationEmail(to, name, token) {
+  const link = `${config.frontendUrl}/verify-email?token=${token}`;
+  const from = config.smtp.from || "ISMS Platform <noreply@isms.co.ke>";
+
+  if (!config.smtp.host) {
+    console.log(`[EMAIL DEV] ─────────────────────────────────────`);
+    console.log(`[EMAIL DEV]  To:      ${to}`);
+    console.log(`[EMAIL DEV]  Subject: Verify your ISMS email address`);
+    console.log(`[EMAIL DEV]  Hi ${name} — verify your email:`);
+    console.log(`[EMAIL DEV]  ${link}`);
+    console.log(`[EMAIL DEV] ─────────────────────────────────────`);
+    return { sent: false, dev: true, link, to };
+  }
+
+  const transport = getTransporter();
+  if (!transport) {
+    console.warn("[EMAIL] SMTP not configured — verification email not sent to", to);
+    return { sent: false, reason: "smtp_not_configured" };
+  }
+
+  const html = `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="font-family:Arial,sans-serif;background:#f4f4f5;margin:0;padding:24px">
+  <div style="max-width:520px;margin:0 auto;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,.08)">
+    <div style="background:#1e3a5f;padding:24px 32px">
+      <h1 style="color:#fff;margin:0;font-size:22px">ISMS — Station Flow</h1>
+    </div>
+    <div style="padding:32px">
+      <p style="color:#374151;font-size:16px">Hi <strong>${escHtml(name)}</strong>,</p>
+      <p style="color:#374151">Please confirm this is your email address to finish setting up your ISMS account.</p>
+      <div style="text-align:center;margin:32px 0">
+        <a href="${escHtml(link)}" style="background:#1e3a5f;color:#fff;text-decoration:none;padding:14px 32px;border-radius:6px;font-size:16px;font-weight:bold;display:inline-block">
+          Verify Email Address
+        </a>
+      </div>
+      <p style="color:#6b7280;font-size:13px">Or copy this link into your browser:</p>
+      <p style="color:#1d4ed8;font-size:13px;word-break:break-all">${escHtml(link)}</p>
+      <p style="color:#9ca3af;font-size:12px;border-top:1px solid #e5e7eb;padding-top:16px;margin-top:24px">
+        This link expires in <strong>48 hours</strong>. If you did not expect this, ignore this email.
+      </p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+  try {
+    const info = await transport.sendMail({
+      from,
+      to,
+      subject: "Verify your ISMS email address",
+      text: `Hi ${name},\n\nPlease confirm your email address:\n${link}\n\nThis link expires in 48 hours.\n\nISMS Platform`,
+      html,
+    });
+    return { sent: true, messageId: info.messageId };
+  } catch (err) {
+    console.error("[EMAIL] Failed to send verification email to", to, "—", err.message);
+    return { sent: false, reason: err.message };
+  }
+}
+
+/**
+ * Send a login-OTP code by email (login OTP is email-only — no SMS).
+ * @param {string} to    - recipient email
+ * @param {string} name  - recipient display name
+ * @param {string} otp   - 6-digit OTP code
+ */
+async function sendLoginOtpEmail(to, name, otp) {
+  const from = config.smtp.from || "ISMS Platform <noreply@isms.co.ke>";
+
+  if (!config.smtp.host) {
+    console.log(`[EMAIL DEV]  Login OTP for ${to}: ${otp}`);
+    return { sent: false, dev: true, otp, to };
+  }
+
+  const transport = getTransporter();
+  if (!transport) return { sent: false, reason: "smtp_not_configured" };
+
+  const html = `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="font-family:Arial,sans-serif;background:#f4f4f5;margin:0;padding:24px">
+  <div style="max-width:520px;margin:0 auto;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,.08)">
+    <div style="background:#1e3a5f;padding:24px 32px">
+      <h1 style="color:#fff;margin:0;font-size:22px">ISMS — Station Flow</h1>
+    </div>
+    <div style="padding:32px">
+      <p style="color:#374151;font-size:16px">Hi <strong>${escHtml(name)}</strong>,</p>
+      <p style="color:#374151">Your login verification code is:</p>
+      <h2 style="letter-spacing:8px;text-align:center;color:#1e3a5f">${escHtml(otp)}</h2>
+      <p style="color:#6b7280;font-size:13px">It expires in <strong>10 minutes</strong>. If you did not attempt to log in, ignore this email and consider changing your password.</p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+  try {
+    const info = await transport.sendMail({
+      from,
+      to,
+      subject: "ISMS — Your login verification code",
+      text: `Hi ${name},\n\nYour ISMS login verification code is: ${otp}\n\nIt expires in 10 minutes. Do not share it.\n\nISMS Platform`,
+      html,
+    });
+    return { sent: true, messageId: info.messageId };
+  } catch (err) {
+    console.error("[EMAIL] Failed to send login OTP to", to, "—", err.message);
+    return { sent: false, reason: err.message };
+  }
+}
+
 // ── Email templates ───────────────────────────────────────────────────────────
 
 function buildInviteHtml(name, role, link) {
@@ -202,4 +319,54 @@ async function sendPayslipEmail({ to, name, month, payslipHtml, companyName = "I
   }
 }
 
-module.exports = { sendInviteEmail, sendPasswordResetEmail, sendPayslipEmail };
+/**
+ * Send an invoice to a client by email.
+ * @param {object} params - { to, name, invoiceNo, invoiceHtml, companyName }
+ */
+async function sendInvoiceEmail({ to, name, invoiceNo, invoiceHtml, companyName = "ISMS" }) {
+  const from = config.smtp.from || `${companyName} <noreply@isms.co.ke>`;
+
+  if (!config.smtp.host) {
+    console.log(`[EMAIL DEV] Invoice ${invoiceNo} for ${to}`);
+    return { sent: false, dev: true, to };
+  }
+
+  const transport = getTransporter();
+  if (!transport) return { sent: false, reason: "smtp_not_configured" };
+
+  const html = `<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  body { font-family:Arial,sans-serif; background:#f4f4f5; margin:0; padding:24px; }
+  .card { max-width:640px; margin:0 auto; background:#fff; border-radius:8px; overflow:hidden; box-shadow:0 2px 8px rgba(0,0,0,.08); }
+  .header { background:#1e3a5f; padding:20px 28px; color:#fff; }
+  .body { padding:28px; }
+</style></head>
+<body><div class="card">
+  <div class="header"><h2 style="margin:0;font-size:18px">${escHtml(companyName)} — Invoice ${escHtml(invoiceNo)}</h2></div>
+  <div class="body">
+    <p>Hi <strong>${escHtml(name)}</strong>,</p>
+    <p>Please find your invoice <strong>${escHtml(invoiceNo)}</strong> below.</p>
+    ${invoiceHtml}
+    <p style="font-size:12px;color:#9ca3af;margin-top:24px;border-top:1px solid #e5e7eb;padding-top:16px">
+      This is an automated email. Do not reply to this message.
+    </p>
+  </div>
+</div></body></html>`;
+
+  try {
+    const info = await transport.sendMail({
+      from,
+      to,
+      subject: `${companyName} — Invoice ${invoiceNo}`,
+      html,
+      text: `Hi ${name},\n\nYour invoice ${invoiceNo} is available. Please log in to the ISMS portal to view it.\n\n${companyName}`,
+    });
+    return { sent: true, messageId: info.messageId };
+  } catch (err) {
+    console.error("[EMAIL] Failed to send invoice to", to, "—", err.message);
+    return { sent: false, reason: err.message };
+  }
+}
+
+module.exports = { sendInviteEmail, sendPasswordResetEmail, sendPayslipEmail, sendInvoiceEmail, sendEmailVerificationEmail, sendLoginOtpEmail };

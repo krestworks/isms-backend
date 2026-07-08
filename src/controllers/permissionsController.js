@@ -249,6 +249,7 @@ async function listRoles(req, res, next) {
       id: r.id,
       name: r.name,
       description: r.description,
+      requiresOtpLogin: r.requiresOtpLogin,
       usersCount: r._count.userRoles,
       permissions: r.rolePermissions.map(rp => rp.permission.code),
       status: "active",
@@ -259,10 +260,10 @@ async function listRoles(req, res, next) {
 
 async function createRole(req, res, next) {
   try {
-    const { name, description, permissions = [] } = req.body;
+    const { name, description, permissions = [], requiresOtpLogin } = req.body;
     if (!name) return res.status(400).json({ success: false, message: "name is required" });
 
-    const role = await prisma.role.create({ data: { name, description } });
+    const role = await prisma.role.create({ data: { name, description, requiresOtpLogin: Boolean(requiresOtpLogin) } });
 
     if (permissions.length > 0) {
       const permRecords = await prisma.permission.findMany({ where: { code: { in: permissions } } });
@@ -279,14 +280,15 @@ async function createRole(req, res, next) {
 async function updateRole(req, res, next) {
   try {
     const { id } = req.params;
-    const { name, description, permissions } = req.body;
+    const { name, description, permissions, requiresOtpLogin } = req.body;
 
     const role = await prisma.role.findUnique({ where: { id } });
     if (!role) return res.status(404).json({ success: false, message: "Role not found" });
 
     const data = {};
-    if (name        !== undefined) data.name        = name;
-    if (description !== undefined) data.description = description;
+    if (name             !== undefined) data.name             = name;
+    if (description      !== undefined) data.description      = description;
+    if (requiresOtpLogin !== undefined) data.requiresOtpLogin = Boolean(requiresOtpLogin);
     await prisma.role.update({ where: { id }, data });
 
     if (Array.isArray(permissions)) {
@@ -312,6 +314,7 @@ async function updateRole(req, res, next) {
       success: true,
       data: {
         id: updated.id, name: updated.name, description: updated.description,
+        requiresOtpLogin: updated.requiresOtpLogin,
         usersCount: updated._count.userRoles,
         permissions: updated.rolePermissions.map(rp => rp.permission.code),
         status: "active",

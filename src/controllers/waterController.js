@@ -1,6 +1,8 @@
 const prisma = require("../config/prisma");
 const permissionService = require("../services/permissionService");
 const financeSync = require("../services/financeSyncService");
+const { sendInvoiceEmail } = require("../services/emailService");
+const { buildInvoiceHtml } = require("../utils/invoiceHtml");
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -382,6 +384,24 @@ async function deleteInvoiceCore(id) {
   return { id };
 }
 exports.deleteInvoiceCore = deleteInvoiceCore;
+
+exports.emailInvoice = async (req, res) => {
+  try {
+    const stationId = await resolveStation(req);
+    if (!stationId) return res.status(400).json({ success: false, message: "No station context" });
+    const { email, name } = req.body;
+    if (!email) return res.status(422).json({ success: false, message: "Recipient email is required" });
+
+    const inv = await prisma.waterInvoice.findFirst({ where: { id: req.params.id, stationId } });
+    if (!inv) return res.status(404).json({ success: false, message: "Invoice not found" });
+
+    const invoiceHtml = buildInvoiceHtml({ ...inv, items: JSON.parse(inv.items || "[]") });
+    const result = await sendInvoiceEmail({ to: email, name: name || inv.client, invoiceNo: inv.invoiceNo, invoiceHtml });
+    if (result.dev) return res.json({ success: true, message: `[DEV] Invoice email logged to console for ${email}`, dev: true });
+    if (!result.sent) return res.status(500).json({ success: false, message: result.reason || "Failed to send email" });
+    res.json({ success: true, message: `Invoice emailed to ${email}` });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+};
 
 // ── Summary ───────────────────────────────────────────────────────────────────
 

@@ -7,16 +7,36 @@ const {
   generateRefreshToken,
   verifyRefreshToken,
   hashResetToken,
+  generateResetToken,
+  generateOtpChallengeToken,
+  verifyOtpChallengeToken,
 } = require("../utils/jwt");
 const { config } = require("../config/env");
 const { getEffectivePermissions, invalidateCache } = require("../services/permissionService");
 const { sendSMS } = require("../services/smsService");
-const { sendInviteEmail } = require("../services/emailService");
+const { sendInviteEmail, sendEmailVerificationEmail, sendLoginOtpEmail } = require("../services/emailService");
 
 const INVITE_TTL_MS = 48 * 60 * 60 * 1000;
 
 const LOGIN_MAX_ATTEMPTS = 5;
 const LOCKOUT_MINUTES    = 15;
+
+// Refresh-token rotation: a token that's already been rotated but is presented
+// again within this window is treated as a benign race (e.g. two near-simultaneous
+// requests from the same client), not theft — it's re-rotated instead of nuking
+// every session. Reuse *after* this window elapses is treated as a real replay.
+const REFRESH_REUSE_GRACE_MS = 20 * 1000;
+
+// Absolute session lifetime cap. The refresh cookie itself slides forward on every
+// rotation (each new token gets a fresh 7-day expiresAt), so an active session never
+// hits that ceiling — this separate, non-sliding cap forces a full re-login
+// periodically even for a continuously-active session, bounding how long a stolen
+// cookie stays useful.
+const ABSOLUTE_SESSION_MAX_MS = 30 * 24 * 60 * 60 * 1000;
+
+// "Trust this device" — skips the login-OTP challenge for this long after the user
+// opts in once.
+const TRUSTED_DEVICE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -53,6 +73,7 @@ async function buildUserResponse(user) {
     status: user.status,
     lastLogin: user.lastLogin,
     createdAt: user.createdAt,
+    hasPin: !!user.pinHash,
   };
 }
 
@@ -86,13 +107,31 @@ function clearRefreshCookie(res) {
   res.clearCookie("refresh_token", { path: "/api/v1/auth" });
 }
 
-async function issueRefreshToken(userId, req) {
+function setTrustedDeviceCookie(res, token) {
+  res.cookie("trusted_device", token, {
+    httpOnly: true,
+    secure: config.isProd,
+    sameSite: config.isProd ? "strict" : "lax",
+    maxAge: TRUSTED_DEVICE_TTL_MS,
+    path: "/api/v1/auth",
+  });
+}
+
+/**
+ * @param {string} userId
+ * @param {import('express').Request} req
+ * @param {Date} [sessionCreatedAt] - carried forward from the parent token on
+ *   rotation so the absolute session cap is measured from the original login,
+ *   not from the most recent refresh.
+ */
+async function issueRefreshToken(userId, req, sessionCreatedAt) {
   const raw = generateRefreshToken({ sub: userId });
   await prisma.refreshToken.create({
     data: {
       userId,
       tokenHash: hashToken(raw),
       expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      sessionCreatedAt: sessionCreatedAt || new Date(),
       ipAddress: req.ip,
       userAgent: req.headers["user-agent"] || "",
     },
@@ -234,26 +273,131 @@ async function login(req, res, next) {
       return res.status(401).json({ success: false, message: "Invalid email or password" });
     }
 
-    // ── Successful login ─────────────────────────────────────────────────────
-    const accessToken = generateAccessToken(buildTokenPayload(user));
-    const rawRefresh  = await issueRefreshToken(user.id, req);
+    // ── Email verification gate ──────────────────────────────────────────────
+    // Every user must prove control of their email — either by completing the
+    // invite-accept flow (acceptInvite sets emailVerifiedAt automatically) or,
+    // for accounts created with a direct password, by clicking the standalone
+    // verification link sent at creation time.
+    if (!user.emailVerifiedAt) {
+      return res.status(403).json({
+        success: false,
+        message: "Please verify your email address before logging in. Check your inbox, or request a new verification link.",
+        code: "EMAIL_NOT_VERIFIED",
+      });
+    }
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { lastLogin: new Date(), loginAttempts: 0, lockedUntil: null },
+    // ── Login OTP gate (per role, admin-configurable via Settings → Roles) ───
+    const activeRoleRecord = await prisma.role.findUnique({
+      where: { name: user.activeRole },
+      select: { requiresOtpLogin: true },
     });
+    if (activeRoleRecord?.requiresOtpLogin) {
+      // Skip the challenge on a device the user previously marked as trusted.
+      const trustedRaw = req.cookies?.trusted_device;
+      if (trustedRaw) {
+        const trusted = await prisma.trustedDevice.findUnique({ where: { tokenHash: hashToken(trustedRaw) } });
+        if (trusted && trusted.userId === user.id && trusted.trustedUntil > new Date()) {
+          await completeLogin(user, req, res, "auth.login", "Successful login (trusted device — OTP skipped)");
+          return;
+        }
+      }
 
-    // Session anomaly detection — async, non-blocking
-    detectSessionAnomaly(user.id, req.ip, req).catch(() => {});
+      const otp    = generateOTP();
+      const expiry = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { loginOtpHash: hashResetToken(otp), loginOtpExpiry: expiry },
+      });
 
-    setRefreshCookie(res, rawRefresh);
-    await writeAudit(user.id, "auth.login", user.email, "Successful login", req);
+      const challenge = generateOtpChallengeToken(user.id);
+      await writeAudit(user.id, "auth.login.otp.requested", user.email, "Login OTP requested", req);
 
-    res.json({
-      success: true,
-      message: "Login successful",
-      data: { accessToken, user: await buildUserResponse(user) },
-    });
+      // Login OTP is delivered by email only (not SMS) — keeps it out of view on a
+      // shared POS screen and off the phone's lock-screen notification banner.
+      const emailResult = await sendLoginOtpEmail(user.email, user.name, otp);
+
+      return res.json({
+        success: true,
+        requiresOtp: true,
+        message: "Enter the code sent to your registered email to finish logging in.",
+        data: {
+          otpChallenge: challenge,
+          ...(config.otpDevDisplay ? { dev_otp: otp, dev_email: emailResult } : {}),
+        },
+      });
+    }
+
+    await completeLogin(user, req, res, "auth.login", "Successful login");
+  } catch (err) {
+    next(err);
+  }
+}
+
+// Shared tail for both the direct-login success path and the post-OTP
+// completion path — issues tokens, records the session, and responds.
+async function completeLogin(user, req, res, auditAction, auditDetail) {
+  const accessToken = generateAccessToken(buildTokenPayload(user));
+  const rawRefresh  = await issueRefreshToken(user.id, req);
+
+  await prisma.user.update({
+    where: { id: user.id },
+    data: { lastLogin: new Date(), loginAttempts: 0, lockedUntil: null },
+  });
+
+  // Session anomaly detection — async, non-blocking
+  detectSessionAnomaly(user.id, req.ip, req).catch(() => {});
+
+  setRefreshCookie(res, rawRefresh);
+  await writeAudit(user.id, auditAction, user.email, auditDetail, req);
+
+  res.json({
+    success: true,
+    message: "Login successful",
+    data: { accessToken, user: await buildUserResponse(user) },
+  });
+}
+
+async function verifyLoginOtp(req, res, next) {
+  try {
+    const { otpChallenge, otp, trustDevice } = req.body;
+    if (!otpChallenge || !otp) {
+      return res.status(422).json({ success: false, message: "otpChallenge and otp are required" });
+    }
+
+    let payload;
+    try { payload = verifyOtpChallengeToken(otpChallenge); }
+    catch { return res.status(401).json({ success: false, message: "OTP challenge expired or invalid. Please log in again." }); }
+
+    const user = await prisma.user.findUnique({ where: { id: payload.sub } });
+    if (!user || !user.loginOtpHash || !user.loginOtpExpiry) {
+      return res.status(401).json({ success: false, message: "No pending OTP for this session. Please log in again." });
+    }
+    if (user.loginOtpExpiry < new Date()) {
+      return res.status(401).json({ success: false, message: "OTP has expired. Please log in again." });
+    }
+    if (hashResetToken(otp) !== user.loginOtpHash) {
+      await writeAudit(user.id, "auth.login.otp.failed", user.email, "Incorrect login OTP", req);
+      return res.status(401).json({ success: false, message: "Incorrect code" });
+    }
+
+    await prisma.user.update({ where: { id: user.id }, data: { loginOtpHash: null, loginOtpExpiry: null } });
+
+    if (trustDevice) {
+      const rawDeviceToken = generateResetToken();
+      await prisma.trustedDevice.create({
+        data: {
+          userId: user.id,
+          tokenHash: hashToken(rawDeviceToken),
+          trustedUntil: new Date(Date.now() + TRUSTED_DEVICE_TTL_MS),
+          ipAddress: req.ip,
+          userAgent: req.headers["user-agent"] || "",
+        },
+      });
+      setTrustedDeviceCookie(res, rawDeviceToken);
+      await writeAudit(user.id, "auth.device.trusted", user.email, "Device marked as trusted — future logins skip OTP", req);
+    }
+
+    await completeLogin(user, req, res, "auth.login.otp", "Successful login (OTP verified)");
   } catch (err) {
     next(err);
   }
@@ -300,23 +444,52 @@ async function refresh(req, res, next) {
     const existingRecord = await prisma.refreshToken.findUnique({ where: { tokenHash: incomingHash } });
 
     if (existingRecord?.revoked) {
-      // Token reuse — revoke all sessions
-      await prisma.refreshToken.updateMany({
-        where: { userId: existingRecord.userId },
-        data: { revoked: true },
-      });
+      // Explicitly revoked (logout, password change, or a prior confirmed-reuse
+      // event) — always a hard stop, no grace window applies here.
       clearRefreshCookie(res);
-      await writeAudit(existingRecord.userId, "auth.refresh.reuse", "security",
-        "Refresh token reuse detected — all sessions revoked", req);
       return res.status(401).json({
-        success: false, message: "Token reuse detected. Please log in again.", code: "TOKEN_REUSE",
+        success: false, message: "Invalid or expired refresh token", code: "INVALID_REFRESH_TOKEN",
       });
+    }
+
+    if (existingRecord?.rotatedAt) {
+      const ageMs = Date.now() - existingRecord.rotatedAt.getTime();
+      if (ageMs > REFRESH_REUSE_GRACE_MS) {
+        // Reused well after it was rotated out — a real replay, not a race. Kill
+        // every session on the account.
+        await prisma.refreshToken.updateMany({
+          where: { userId: existingRecord.userId },
+          data: { revoked: true },
+        });
+        clearRefreshCookie(res);
+        await writeAudit(existingRecord.userId, "auth.refresh.reuse", "security",
+          "Refresh token reuse detected — all sessions revoked", req);
+        return res.status(401).json({
+          success: false, message: "Token reuse detected. Please log in again.", code: "TOKEN_REUSE",
+        });
+      }
+      // Within the grace window — treat as a benign concurrent-request race
+      // (e.g. two in-flight requests both triggered a refresh) and let it rotate
+      // again rather than punishing the whole session.
     }
 
     if (!existingRecord || existingRecord.expiresAt < new Date()) {
       clearRefreshCookie(res);
       return res.status(401).json({
         success: false, message: "Invalid or expired refresh token", code: "INVALID_REFRESH_TOKEN",
+      });
+    }
+
+    if (Date.now() - existingRecord.sessionCreatedAt.getTime() > ABSOLUTE_SESSION_MAX_MS) {
+      await prisma.refreshToken.updateMany({
+        where: { userId: existingRecord.userId },
+        data: { revoked: true },
+      });
+      clearRefreshCookie(res);
+      await writeAudit(existingRecord.userId, "auth.refresh.max_age", "security",
+        "Session exceeded absolute lifetime cap — all sessions on this chain revoked", req);
+      return res.status(401).json({
+        success: false, message: "Your session has expired for security. Please log in again.", code: "SESSION_MAX_AGE",
       });
     }
 
@@ -337,10 +510,11 @@ async function refresh(req, res, next) {
       return res.status(403).json({ success: false, message: "Account is no longer active" });
     }
 
-    // Rotate token
-    await prisma.refreshToken.update({ where: { id: existingRecord.id }, data: { revoked: true } });
+    // Rotate token — mark superseded (not hard-revoked) so the grace window above
+    // can still recognize and tolerate a near-simultaneous duplicate request.
+    await prisma.refreshToken.update({ where: { id: existingRecord.id }, data: { rotatedAt: new Date() } });
     const newAccessToken = generateAccessToken(buildTokenPayload(user));
-    const newRawRefresh  = await issueRefreshToken(user.id, req);
+    const newRawRefresh  = await issueRefreshToken(user.id, req, existingRecord.sessionCreatedAt);
     setRefreshCookie(res, newRawRefresh);
 
     res.json({ success: true, data: { accessToken: newAccessToken } });
@@ -469,7 +643,7 @@ async function requestPasswordReset(req, res, next) {
         `Your ISMS password reset code is: ${otp}. It expires in 10 minutes. Do not share it.`,
       );
 
-      if (config.isDev) {
+      if (config.otpDevDisplay) {
         return res.json({
           success: true,
           message: "Password reset OTP sent",
@@ -619,6 +793,10 @@ async function acceptInvite(req, res, next) {
         status: "Active",
         inviteToken: null,
         inviteTokenExpiry: null,
+        // Only the account owner could have received and opened this link,
+        // so completing the invite is itself proof of email ownership — no
+        // separate verification step needed for this path.
+        emailVerifiedAt: user.emailVerifiedAt ?? new Date(),
       },
     });
 
@@ -631,8 +809,166 @@ async function acceptInvite(req, res, next) {
   }
 }
 
+// ── Standalone Email Verification ─────────────────────────────────────────────
+// For accounts created with a direct password (no invite link) — the only
+// path where nothing else already proves the user controls their inbox.
+
+async function verifyEmail(req, res, next) {
+  try {
+    const { token } = req.body.token ? req.body : req.params;
+    if (!token) return res.status(422).json({ success: false, message: "token is required" });
+
+    const user = await prisma.user.findFirst({
+      where: { emailVerifyToken: hashResetToken(token), emailVerifyTokenExpiry: { gt: new Date() } },
+    });
+    if (!user) {
+      return res.status(400).json({
+        success: false,
+        message: "Verification link is invalid or has expired. Request a new one.",
+        code: "INVALID_VERIFY_TOKEN",
+      });
+    }
+
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { emailVerifiedAt: new Date(), emailVerifyToken: null, emailVerifyTokenExpiry: null },
+    });
+    await writeAudit(user.id, "auth.email.verified", user.email, "Email address verified", req);
+
+    res.json({ success: true, message: "Email verified. You can now log in." });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function resendEmailVerification(req, res, next) {
+  try {
+    const { email } = req.body;
+    const user = await prisma.user.findUnique({ where: { email } });
+
+    if (user && !user.emailVerifiedAt) {
+      const rawToken = generateResetToken();
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { emailVerifyToken: hashResetToken(rawToken), emailVerifyTokenExpiry: new Date(Date.now() + 48 * 60 * 60 * 1000) },
+      });
+      const emailResult = await sendEmailVerificationEmail(user.email, user.name, rawToken);
+      await writeAudit(user.id, "auth.email.verify.resent", user.email, "Verification email resent", req);
+
+      if (config.isDev) {
+        return res.json({ success: true, message: "Verification email sent", dev_email: emailResult });
+      }
+    }
+
+    // Same response whether the account exists, or is already verified — avoids enumeration
+    res.json({ success: true, message: "If an unverified account with that email exists, a new verification link has been sent." });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// ── Quick-unlock PIN (POS lock screen) ────────────────────────────────────────
+// A short PIN a user can set to re-unlock a terminal they locked themselves,
+// avoiding a full re-login between customers. Verified server-side (not just in
+// the frontend) so it can't be bypassed by inspecting client JS — the underlying
+// JWT session is untouched throughout; this only gates the lock-screen overlay.
+
+async function setPin(req, res, next) {
+  try {
+    const { pin, currentPassword } = req.body;
+    if (!pin || !/^\d{4,6}$/.test(pin)) {
+      return res.status(422).json({ success: false, message: "PIN must be 4-6 digits" });
+    }
+    if (!currentPassword) {
+      return res.status(422).json({ success: false, message: "currentPassword is required to set a PIN" });
+    }
+
+    const user = await prisma.user.findUnique({ where: { id: req.user.sub } });
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+
+    const match = await bcrypt.compare(currentPassword, user.password);
+    if (!match) return res.status(400).json({ success: false, message: "Current password is incorrect" });
+
+    const pinHash = await bcrypt.hash(pin, config.bcryptRounds);
+    await prisma.user.update({ where: { id: user.id }, data: { pinHash } });
+    await writeAudit(user.id, "auth.pin.set", "pin", "Quick-unlock PIN set/changed", req);
+
+    res.json({ success: true, message: "PIN set" });
+  } catch (err) { next(err); }
+}
+
+async function clearPin(req, res, next) {
+  try {
+    await prisma.user.update({ where: { id: req.user.sub }, data: { pinHash: null } });
+    await writeAudit(req.user.sub, "auth.pin.cleared", "pin", "Quick-unlock PIN removed", req);
+    res.json({ success: true, message: "PIN removed" });
+  } catch (err) { next(err); }
+}
+
+async function verifyPin(req, res, next) {
+  try {
+    const { pin } = req.body;
+    if (!pin) return res.status(422).json({ success: false, message: "pin is required" });
+
+    const user = await prisma.user.findUnique({ where: { id: req.user.sub } });
+    if (!user?.pinHash) {
+      return res.status(409).json({ success: false, message: "No PIN set for this account", code: "NO_PIN_SET" });
+    }
+
+    const match = await bcrypt.compare(pin, user.pinHash);
+    if (!match) {
+      await writeAudit(user.id, "auth.pin.failed", "pin", "Incorrect quick-unlock PIN attempt", req);
+      return res.status(401).json({ success: false, message: "Incorrect PIN" });
+    }
+
+    res.json({ success: true, message: "Unlocked" });
+  } catch (err) { next(err); }
+}
+
+// ── Session management (self-service) ─────────────────────────────────────────
+
+async function listSessions(req, res, next) {
+  try {
+    const currentRaw  = req.cookies?.refresh_token;
+    const currentHash = currentRaw ? hashToken(currentRaw) : null;
+
+    const sessions = await prisma.refreshToken.findMany({
+      where: { userId: req.user.sub, revoked: false, expiresAt: { gt: new Date() } },
+      orderBy: { createdAt: "desc" },
+      select: { id: true, ipAddress: true, userAgent: true, createdAt: true, expiresAt: true, tokenHash: true },
+    });
+
+    res.json({
+      success: true,
+      data: sessions.map(s => ({
+        id: s.id,
+        ipAddress: s.ipAddress,
+        userAgent: s.userAgent,
+        createdAt: s.createdAt,
+        expiresAt: s.expiresAt,
+        current: s.tokenHash === currentHash,
+      })),
+    });
+  } catch (err) { next(err); }
+}
+
+async function revokeSession(req, res, next) {
+  try {
+    const { id } = req.params;
+    const session = await prisma.refreshToken.findUnique({ where: { id } });
+    if (!session || session.userId !== req.user.sub || session.revoked) {
+      return res.status(404).json({ success: false, message: "Session not found" });
+    }
+    await prisma.refreshToken.update({ where: { id }, data: { revoked: true } });
+    await writeAudit(req.user.sub, "auth.session.revoked", "session",
+      `Revoked session from ${session.ipAddress || "unknown IP"}`, req);
+    res.json({ success: true, message: "Session revoked" });
+  } catch (err) { next(err); }
+}
+
 module.exports = {
   login,
+  verifyLoginOtp,
   logout,
   refresh,
   getMe,
@@ -645,4 +981,11 @@ module.exports = {
   switchRole,
   getInvite,
   acceptInvite,
+  verifyEmail,
+  resendEmailVerification,
+  setPin,
+  clearPin,
+  verifyPin,
+  listSessions,
+  revokeSession,
 };

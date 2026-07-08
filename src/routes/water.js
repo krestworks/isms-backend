@@ -45,5 +45,6 @@ router.get("/invoices",         requirePermission("water.production.view"),     
 router.post("/invoices",        requirePermission("water.invoices.issue"),      ctrl.createInvoice);
 router.put("/invoices/:id",     requirePermission("water.invoices.issue"),      ctrl.updateInvoice);
 router.delete("/invoices/:id",  requirePermission("water.invoices.issue"),      requestAction("WaterInvoice"));
+router.post("/invoices/:id/email", requirePermission("water.invoices.issue"),   ctrl.emailInvoice);
 
 module.exports = router;

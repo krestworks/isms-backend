@@ -205,9 +205,14 @@ async function setupExtraUsers(ctx) {
           email: u.email, password: hashed, name: u.name, phone: u.phone, employeeId: u.employeeId,
           activeRole: u.activeRole, status: "Active", isEmployee: u.isEmployee,
           accountId: account.id, homeLocation: station.id,
+          // Demo/bootstrap accounts don't go through the real invite flow —
+          // treat as pre-verified so login isn't blocked (see authController.login).
+          emailVerifiedAt: new Date(),
         },
       });
       console.log(`  Created: ${u.email}`);
+    } else if (!user.emailVerifiedAt) {
+      user = await prisma.user.update({ where: { id: user.id }, data: { emailVerifiedAt: new Date() } });
     }
     for (const roleName of u.roles) {
       const role = await prisma.role.findUnique({ where: { name: roleName } });

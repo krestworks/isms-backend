@@ -22,6 +22,7 @@ router.get("/invoices",       requirePermission("auto.billing.view"),   c.listIn
 router.post("/invoices",      requirePermission("auto.invoices.issue"), c.createInvoice);
 router.put("/invoices/:id",   requirePermission("auto.invoices.issue"), c.updateInvoice);
 router.delete("/invoices/:id",requirePermission("auto.invoices.issue"), requestAction("AutoInvoice"));
+router.post("/invoices/:id/email", requirePermission("auto.invoices.issue"), c.emailInvoice);
 
 router.get("/parts",       requirePermission("auto.parts.view"),      c.listParts);
 router.post("/parts",      requirePermission("auto.inventory.manage"),c.createPart);

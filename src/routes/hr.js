@@ -37,6 +37,7 @@ router.get   ("/self/leaves/balances",      self.getMyLeaveBalances);
 router.get   ("/self/leaves",               self.getMyLeaves);
 router.post  ("/self/leaves",               self.submitLeave);
 router.put   ("/self/leaves/:id/cancel",    self.cancelLeave);
+router.put   ("/self/leaves/:id/adjust",    self.adjustLeave);
 router.get   ("/self/shifts",               self.getMyShifts);
 router.get   ("/self/disciplinary",                    self.getMyDisciplinary);
 router.get   ("/self/documents",                       self.getMyDocuments);

@@ -254,7 +254,7 @@ async function checkIn(req, res, next) {
     }
 
     const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    today.setUTCHours(0, 0, 0, 0);
 
     const existing = await prisma.attendance.findUnique({
       where: { employeeId_date: { employeeId: callerEmployee.id, date: today } },
@@ -283,7 +283,7 @@ async function checkOut(req, res, next) {
     }
 
     const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    today.setUTCHours(0, 0, 0, 0);
 
     const existing = await prisma.attendance.findUnique({
       where: { employeeId_date: { employeeId: callerEmployee.id, date: today } },
@@ -331,7 +331,7 @@ async function upsertAttendance(req, res, next) {
     }
 
     const dayDate = new Date(date);
-    dayDate.setHours(0, 0, 0, 0);
+    dayDate.setUTCHours(0, 0, 0, 0);
 
     // Auto-detect if employee is on approved leave that day
     let finalStatus = resolvedStatus;
