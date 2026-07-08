@@ -10,6 +10,7 @@ const EMPLOYEE_SELECT = {
   employeeNumber: true,
   stationId: true,
   kraPin: true,
+  name: true, // set only when there's no linked user — see hrEmployeesController's fallback pattern
   user: { select: { id: true, name: true } },
   department: { select: { id: true, name: true } },
   jobTitle: { select: { id: true, title: true } },
@@ -346,7 +347,7 @@ async function bulkRunPayroll(req, res, next) {
       return {
         employeeId: emp.id,
         employeeNumber: emp.employeeNumber ?? "—",
-        name:       emp.user?.name    ?? "—",
+        name:       emp.user?.name ?? emp.name ?? "—",
         department: emp.department?.name ?? "—",
         jobTitle:   emp.jobTitle?.title  ?? "—",
         stationId:  emp.stationId,
@@ -515,7 +516,7 @@ async function sendPayslip(req, res, next) {
       include: {
         employee: {
           select: {
-            id: true, employeeNumber: true, kraPin: true,
+            id: true, employeeNumber: true, kraPin: true, name: true,
             user:       { select: { name: true, email: true } },
             department: { select: { name: true } },
             jobTitle:   { select: { title: true } },
@@ -529,7 +530,7 @@ async function sendPayslip(req, res, next) {
     }
 
     const emp  = rec.employee;
-    const name = emp?.user?.name  || "Employee";
+    const name = emp?.user?.name || emp?.name || "Employee";
     const to   = emp?.user?.email || null;
     if (!to) return res.status(422).json({ success: false, message: "Employee has no email address" });
 
@@ -598,7 +599,7 @@ function _esc(str) {
 async function bulkCreatePayroll(req, res, next) {
   try {
     const stationId = await resolveStation(req);
-    const { month, rows } = req.body;
+    const { month, rows, scope } = req.body;
 
     if (!month || !Array.isArray(rows) || !rows.length) {
       return res.status(422).json({ success: false, message: "month and rows[] are required" });
@@ -612,11 +613,28 @@ async function bulkCreatePayroll(req, res, next) {
     });
     const existingSet = new Set(existing.map(r => r.employeeId));
 
-    let created = 0, skipped = 0, failed = 0;
-    const errors = [];
+    const submitter = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { name: true } });
 
-    // Create all records in a single transaction
+    let created = 0, skipped = 0, failed = 0, totalNetPay = 0;
+    const errors = [];
+    let batchId = null;
+
+    // Create the batch + all its records in a single transaction — the batch
+    // groups these records so the Records view can show "the run this employee
+    // was processed in" instead of one flat list of every payroll record ever.
     await prisma.$transaction(async (tx) => {
+      const batch = await tx.payrollBatch.create({
+        data: {
+          stationId: stationId || null,
+          month,
+          scope: scope || "All Employees",
+          status: "processed",
+          submittedBy: req.user.sub,
+          submittedByName: submitter?.name || "Unknown",
+        },
+      });
+      batchId = batch.id;
+
       for (const row of rows) {
         if (row.noSalary) { skipped++; continue; }
         if (existingSet.has(row.employeeId)) { skipped++; continue; }
@@ -645,7 +663,7 @@ async function bulkCreatePayroll(req, res, next) {
           await tx.payroll.create({
             data: {
               stationId: stationId || emp.stationId,
-              employeeId, month,
+              employeeId, month, batchId,
               basicSalary:        parseFloat(basicSalary),
               houseAllowance:     parseFloat(houseAllowance),
               transportAllowance: parseFloat(transportAllowance),
@@ -662,18 +680,68 @@ async function bulkCreatePayroll(req, res, next) {
             },
           });
           created++;
+          totalNetPay += net;
         } catch (e) {
           if (e.code === "P2002") { skipped++; }
           else { failed++; errors.push(`${row.name || employeeId}: ${e.message}`); }
         }
       }
+
+      await tx.payrollBatch.update({ where: { id: batchId }, data: { recordCount: created, totalNetPay } });
     }, { timeout: 30_000 });
 
     res.status(201).json({
       success: true,
       message: `Payroll run complete: ${created} created, ${skipped} skipped, ${failed} failed`,
-      data: { created, skipped, failed, month, errors: errors.slice(0, 10) },
+      data: { created, skipped, failed, month, batchId, errors: errors.slice(0, 10) },
     });
+  } catch (err) { next(err); }
+}
+
+// ── GET /hr/payroll/batches ───────────────────────────────────────────────────
+
+async function listPayrollBatches(req, res, next) {
+  try {
+    const { month, page = "1", limit = "25" } = req.query;
+    const pageNum  = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 25));
+
+    const scopeWhere = await stationScopeWhere(req);
+    const where = {};
+    if (month) where.month = month;
+    // stationScopeWhere returns a Payroll-shaped filter (stationId: ... or {in:[...]}).
+    // A batch's stationId is nullable (multi-station "All Locations" runs), so only
+    // apply the scope when it actually constrains to specific station(s).
+    if (scopeWhere.stationId) where.stationId = scopeWhere.stationId;
+
+    const [batches, total] = await prisma.$transaction([
+      prisma.payrollBatch.findMany({
+        where,
+        orderBy: { createdAt: "desc" },
+        skip: (pageNum - 1) * limitNum,
+        take: limitNum,
+      }),
+      prisma.payrollBatch.count({ where }),
+    ]);
+
+    res.json({ success: true, data: batches, meta: { page: pageNum, limit: limitNum, total, pages: Math.ceil(total / limitNum) } });
+  } catch (err) { next(err); }
+}
+
+// ── GET /hr/payroll/batches/:id ───────────────────────────────────────────────
+
+async function getPayrollBatch(req, res, next) {
+  try {
+    const batch = await prisma.payrollBatch.findUnique({ where: { id: req.params.id } });
+    if (!batch) return res.status(404).json({ success: false, message: "Batch not found" });
+
+    const records = await prisma.payroll.findMany({
+      where: { batchId: batch.id },
+      include: { employee: { select: EMPLOYEE_SELECT } },
+      orderBy: { createdAt: "asc" },
+    });
+
+    res.json({ success: true, data: { ...batch, records } });
   } catch (err) { next(err); }
 }
 
@@ -695,7 +763,7 @@ async function bulkSendPayslips(req, res, next) {
       include: {
         employee: {
           select: {
-            id: true, employeeNumber: true, kraPin: true,
+            id: true, employeeNumber: true, kraPin: true, name: true,
             user:       { select: { name: true, email: true } },
             department: { select: { name: true } },
             jobTitle:   { select: { title: true } },
@@ -709,7 +777,7 @@ async function bulkSendPayslips(req, res, next) {
 
     for (const rec of records) {
       const emp  = rec.employee;
-      const name = emp?.user?.name || "Employee";
+      const name = emp?.user?.name || emp?.name || "Employee";
       const to   = emp?.user?.email;
       if (!to) { failed++; errors.push(`${name}: no email`); continue; }
 
@@ -763,4 +831,5 @@ module.exports = {
   getPayrollSettings, savePayrollSettings,
   getBanks, getBankBranches,
   bulkRunPayroll, bulkCreatePayroll, bulkUpdateStatus, sendPayslip, bulkSendPayslips,
+  listPayrollBatches, getPayrollBatch,
 };

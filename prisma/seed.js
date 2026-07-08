@@ -17,6 +17,7 @@ const ALL_PERMISSIONS = [
   { code: "settings.station.configure",     category: "settings",      description: "Configure station settings" },
   { code: "settings.users.manage",          category: "settings",      description: "Create and manage user accounts" },
   { code: "settings.permissions.manage",    category: "settings",      description: "Assign/revoke user-level permissions" },
+  { code: "settings.sessions.manage",       category: "settings",      description: "View and revoke any user's active login sessions" },
 
   // ── auth / user account management (legacy codes kept for compatibility) ──
   { code: "auth.users.view",                category: "auth",          description: "View users" },
@@ -331,7 +332,7 @@ const EMPLOYEE_CODES = [
 const SUPERADMIN_CODES = [
   "accounts.view", "accounts.create", "accounts.manage",
   "stations.view", "stations.create", "stations.manage",
-  "settings.view", "settings.users.manage",
+  "settings.view", "settings.users.manage", "settings.sessions.manage",
   "auth.users.view", "auth.users.create", "auth.users.edit", "auth.users.delete",
   "auth.roles.view", "auth.roles.manage",
 ];
@@ -439,6 +440,7 @@ async function main() {
     account = await prisma.account.create({
       data: {
         name: "Krestworks Solutions",
+        slug: "krestworks-solutions",
         contactEmail: "admin@isms.co.ke",
         contactPhone: "+254700000001",
         tagline: "Powering Every Journey",
@@ -450,11 +452,17 @@ async function main() {
     });
     console.log(`Account created: ${account.name} (${account.id})`);
   } else {
-    // Backfill branding fields on existing account
-    if (!account.tagline) {
+    // Backfill branding/slug fields on existing account
+    if (!account.tagline || !account.slug) {
       account = await prisma.account.update({
         where: { id: account.id },
-        data: { tagline: "Powering Every Journey", website: "https://krestworks.co.ke", address: "Nairobi, Kenya", country: "Kenya" },
+        data: {
+          tagline: account.tagline || "Powering Every Journey",
+          website: account.website || "https://krestworks.co.ke",
+          address: account.address || "Nairobi, Kenya",
+          country: account.country || "Kenya",
+          slug: account.slug || "krestworks-solutions",
+        },
       });
     }
     console.log(`Account: ${account.name} (${account.id})`);

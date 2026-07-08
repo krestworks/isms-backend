@@ -13,6 +13,7 @@ datasource db {
 model Account {
   id           String   @id @default(cuid())
   name         String
+  slug         String?  @unique // kebab-case of name, set once at creation — used in public URLs (e.g. /careers/:slug) instead of the raw id
   contactEmail String?
   contactPhone String?
   logo         String?  @db.LongText  // base64 data URL of business logo
@@ -25,8 +26,30 @@ model Account {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  users    User[]
-  stations Station[]
+  users         User[]
+  stations      Station[]
+  careersApiKeys CareersApiKey[]
+}
+
+// Admin-generated key for embedding the public job board on an EXTERNAL site
+// (the first-party /careers/:slug page on this app doesn't need one — it's
+// already same-origin). Scoped to a single allowed origin + expiry so a leaked
+// key has bounded blast radius.
+model CareersApiKey {
+  id            String    @id @default(cuid())
+  accountId     String
+  name          String    // human label, e.g. "Marketing site widget"
+  tokenHash     String    @unique
+  allowedOrigin String    // exact origin the key is valid from, e.g. "https://krestworks.co.ke"
+  expiresAt     DateTime
+  createdBy     String
+  lastUsedAt    DateTime?
+  revoked       Boolean   @default(false)
+  createdAt     DateTime  @default(now())
+
+  account Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId])
 }
 
 model Station {
@@ -481,6 +504,7 @@ model Payroll {
   id                 String   @id @default(cuid())
   stationId          String
   employeeId         String
+  batchId            String?  // the PayrollBatch run that created this record (null for one-off manual entries)
   month              String
   basicSalary        Float    @default(0)
   houseAllowance     Float    @default(0)
@@ -499,11 +523,33 @@ model Payroll {
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 
-  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  employee Employee      @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  batch    PayrollBatch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
 
   @@unique([employeeId, month])
   @@index([month, stationId])     // payroll run by month + station
   @@index([stationId, status])    // filter by status within station
+  @@index([batchId])
+}
+
+// One row per "Submit Batch" action in the payroll batch-entry flow — groups
+// the Payroll records it created so the Records view can show "the batch this
+// employee was processed in" instead of one flat list of every employee ever.
+model PayrollBatch {
+  id              String   @id @default(cuid())
+  stationId       String?  // null when the batch spans multiple stations ("All Locations")
+  month           String
+  scope           String   @default("All Employees") // human-readable description of the selection filter used
+  status          String   @default("processed")      // "processed" — reserved for a future "reversed" state
+  submittedBy     String
+  submittedByName String
+  recordCount     Int      @default(0)
+  totalNetPay     Float    @default(0)
+  createdAt       DateTime @default(now())
+
+  payrolls Payroll[]
+
+  @@index([month, stationId])
 }
 
 // ── Performance Tasks ─────────────────────────────────────────────────────────

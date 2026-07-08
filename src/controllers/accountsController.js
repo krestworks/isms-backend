@@ -13,6 +13,26 @@ function generateInviteToken() {
   return crypto.randomBytes(32).toString("hex");
 }
 
+function slugify(name) {
+  return name.toLowerCase().trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60) || "account";
+}
+
+// Generates a unique, stable, URL-safe slug from the account name (e.g. for
+// /careers/:slug) — appends -2, -3, ... on collision.
+async function generateUniqueSlug(name) {
+  const base = slugify(name);
+  let slug = base;
+  let n = 2;
+  while (await prisma.account.findUnique({ where: { slug }, select: { id: true } })) {
+    slug = `${base}-${n}`;
+    n++;
+  }
+  return slug;
+}
+
 // ── GET /accounts ─────────────────────────────────────────────────────────────
 // SuperAdmin only — list all business accounts.
 
@@ -66,6 +86,7 @@ async function createAccount(req, res, next) {
     const account = await prisma.account.create({
       data: {
         name,
+        slug: await generateUniqueSlug(name),
         contactEmail: contactEmail || emailLower,
         contactPhone: contactPhone || adminPhone || undefined,
         status: "Active",

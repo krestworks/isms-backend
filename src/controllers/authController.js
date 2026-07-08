@@ -12,7 +12,7 @@ const {
   verifyOtpChallengeToken,
 } = require("../utils/jwt");
 const { config } = require("../config/env");
-const { getEffectivePermissions, invalidateCache } = require("../services/permissionService");
+const { getEffectivePermissions, hasPermission, invalidateCache } = require("../services/permissionService");
 const { sendSMS } = require("../services/smsService");
 const { sendInviteEmail, sendEmailVerificationEmail, sendLoginOtpEmail } = require("../services/emailService");
 
@@ -58,6 +58,17 @@ async function buildUserResponse(user) {
     homeLocationName = station?.name ?? undefined;
   }
 
+  // Module/business assignment from the linked Employee record — used by the
+  // frontend to scope operational (non-managerial) roles to only the specific
+  // businesses they were assigned to during onboarding.
+  let workModules = undefined;
+  if (user.isEmployee) {
+    const employee = await prisma.employee.findUnique({ where: { userId: user.id }, select: { workModules: true } });
+    if (employee?.workModules) {
+      try { workModules = JSON.parse(employee.workModules); } catch { workModules = undefined; }
+    }
+  }
+
   return {
     id: user.id,
     accountId: user.accountId ?? undefined,
@@ -74,6 +85,7 @@ async function buildUserResponse(user) {
     lastLogin: user.lastLogin,
     createdAt: user.createdAt,
     hasPin: !!user.pinHash,
+    workModules,
   };
 }
 
@@ -541,7 +553,7 @@ async function getMyAccount(req, res, next) {
     if (!user?.accountId) return res.json({ success: true, data: null });
     const account = await prisma.account.findUnique({
       where: { id: user.accountId },
-      select: { id: true, name: true, logo: true, tagline: true, website: true, address: true, country: true, contactEmail: true, contactPhone: true, status: true },
+      select: { id: true, name: true, slug: true, logo: true, tagline: true, website: true, address: true, country: true, contactEmail: true, contactPhone: true, status: true },
     });
     res.json({ success: true, data: account });
   } catch (err) { next(err); }
@@ -952,16 +964,75 @@ async function listSessions(req, res, next) {
   } catch (err) { next(err); }
 }
 
+// True if the caller holds settings.sessions.manage AND (is a global admin OR
+// shares the same account + station as the target user). Mirrors the
+// station-scoping pattern used throughout usersController.js.
+async function canManageUserSessions(req, targetUserId) {
+  const canManage = await hasPermission(req.user.sub, "global", "settings.sessions.manage");
+  if (!canManage) return false;
+
+  const isGlobalAdmin = await hasPermission(req.user.sub, "global", "stations.view");
+  if (isGlobalAdmin) return true;
+
+  const [caller, target] = await Promise.all([
+    prisma.user.findUnique({ where: { id: req.user.sub }, select: { homeLocation: true, accountId: true } }),
+    prisma.user.findUnique({ where: { id: targetUserId }, select: { homeLocation: true, accountId: true } }),
+  ]);
+  if (!caller || !target) return false;
+  if (caller.accountId !== target.accountId) return false;
+  return !!caller.homeLocation && caller.homeLocation === target.homeLocation;
+}
+
+// ── GET /auth/sessions/all — Admin/Manager: every active session in scope ──────
+// Admins (stations.view) see every session on their account; Managers/
+// LocationHeads see only sessions belonging to users at their own station.
+
+async function listAllSessions(req, res, next) {
+  try {
+    const canManage = await hasPermission(req.user.sub, "global", "settings.sessions.manage");
+    if (!canManage) return res.status(403).json({ success: false, message: "Access denied" });
+
+    const userWhere = {};
+    if (req.user.accountId) userWhere.accountId = req.user.accountId;
+
+    const isGlobalAdmin = await hasPermission(req.user.sub, "global", "stations.view");
+    if (!isGlobalAdmin) {
+      const caller = await prisma.user.findUnique({ where: { id: req.user.sub }, select: { homeLocation: true } });
+      if (!caller?.homeLocation) return res.json({ success: true, data: [] });
+      userWhere.homeLocation = caller.homeLocation;
+    }
+
+    const sessions = await prisma.refreshToken.findMany({
+      where: { revoked: false, expiresAt: { gt: new Date() }, user: userWhere },
+      orderBy: { createdAt: "desc" },
+      select: {
+        id: true, ipAddress: true, userAgent: true, createdAt: true, expiresAt: true,
+        user: { select: { id: true, name: true, email: true, activeRole: true } },
+      },
+    });
+
+    res.json({ success: true, data: sessions });
+  } catch (err) { next(err); }
+}
+
 async function revokeSession(req, res, next) {
   try {
     const { id } = req.params;
     const session = await prisma.refreshToken.findUnique({ where: { id } });
-    if (!session || session.userId !== req.user.sub || session.revoked) {
+    if (!session || session.revoked) {
       return res.status(404).json({ success: false, message: "Session not found" });
     }
+
+    const isOwnSession = session.userId === req.user.sub;
+    if (!isOwnSession && !(await canManageUserSessions(req, session.userId))) {
+      return res.status(404).json({ success: false, message: "Session not found" });
+    }
+
     await prisma.refreshToken.update({ where: { id }, data: { revoked: true } });
     await writeAudit(req.user.sub, "auth.session.revoked", "session",
-      `Revoked session from ${session.ipAddress || "unknown IP"}`, req);
+      isOwnSession
+        ? `Revoked own session from ${session.ipAddress || "unknown IP"}`
+        : `Revoked a session for another user (${session.userId})`, req);
     res.json({ success: true, message: "Session revoked" });
   } catch (err) { next(err); }
 }
@@ -987,5 +1058,6 @@ module.exports = {
   clearPin,
   verifyPin,
   listSessions,
+  listAllSessions,
   revokeSession,
 };

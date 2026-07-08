@@ -198,7 +198,7 @@ async function getLeaveBalances(req, res, next) {
           leaveType: { select: { id: true, name: true, isPaid: true, daysAllowed: true } },
           employee: {
             select: {
-              id: true, employeeNumber: true,
+              id: true, employeeNumber: true, name: true,
               user: { select: { id: true, name: true, email: true } },
               department: { select: { id: true, name: true } },
             },

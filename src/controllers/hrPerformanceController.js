@@ -5,6 +5,7 @@ const { resolveStation, canAccessStation, stationScopeWhere } = require("../midd
 const EMPLOYEE_SELECT = {
   id: true,
   employeeNumber: true,
+  name: true, // set only when there's no linked user
   user: { select: { id: true, name: true } },
   department: { select: { id: true, name: true } },
 };

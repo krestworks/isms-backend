@@ -23,7 +23,7 @@ async function listDocuments(req, res, next) {
         id: true, employeeId: true, type: true, fileName: true, fileSize: true,
         expiresOn: true, status: true, notes: true, caseId: true,
         uploadedBy: true, uploadedAt: true,
-        employee: { select: { id: true, employeeNumber: true, user: { select: { name: true } } } },
+        employee: { select: { id: true, employeeNumber: true, name: true, user: { select: { name: true } } } },
       },
       orderBy: { uploadedAt: "desc" },
     });
@@ -80,7 +80,7 @@ async function createDocument(req, res, next) {
         id: true, employeeId: true, type: true, fileName: true, fileSize: true,
         expiresOn: true, status: true, notes: true, caseId: true,
         uploadedBy: true, uploadedAt: true,
-        employee: { select: { id: true, employeeNumber: true, user: { select: { name: true } } } },
+        employee: { select: { id: true, employeeNumber: true, name: true, user: { select: { name: true } } } },
       },
     });
 
@@ -116,7 +116,7 @@ async function updateDocument(req, res, next) {
         id: true, employeeId: true, type: true, fileName: true, fileSize: true,
         expiresOn: true, status: true, notes: true, caseId: true,
         uploadedBy: true, uploadedAt: true,
-        employee: { select: { id: true, employeeNumber: true, user: { select: { name: true } } } },
+        employee: { select: { id: true, employeeNumber: true, name: true, user: { select: { name: true } } } },
       },
     });
 

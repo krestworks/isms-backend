@@ -725,13 +725,16 @@ describe("Active sessions & force logout", () => {
     expect(res.body.data.some(s => s.current)).toBe(true);
   });
 
-  test("a user cannot revoke another user's session", async () => {
+  test("a user without settings.sessions.manage cannot revoke another user's session", async () => {
+    // Attendant has no session-management permission at all — unlike Manager,
+    // who legitimately can manage sessions for users at their own station
+    // (that's the feature under test elsewhere in this file).
     const loginA = await request(app)
       .post("/api/v1/auth/login")
-      .send({ email: "manager@isms.co.ke", password: "Manager@1234" });
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
     const loginB = await request(app)
       .post("/api/v1/auth/login")
-      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+      .send({ email: "manager@isms.co.ke", password: "Manager@1234" });
 
     const sessionsB = await request(app)
       .get("/api/v1/auth/sessions")
@@ -742,6 +745,45 @@ describe("Active sessions & force logout", () => {
       .delete(`/api/v1/auth/sessions/${targetId}`)
       .set("Authorization", `Bearer ${loginA.body.data.accessToken}`);
     expect(res.status).toBe(404);
+  });
+
+  test("Manager can revoke a session for a user at their own station (settings.sessions.manage)", async () => {
+    const managerLogin = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "manager@isms.co.ke", password: "Manager@1234" });
+
+    const attendantLogin = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+
+    const sessionsAll = await request(app)
+      .get("/api/v1/auth/sessions/all")
+      .set("Authorization", `Bearer ${managerLogin.body.data.accessToken}`);
+    expect(sessionsAll.status).toBe(200);
+    const target = sessionsAll.body.data.find(s => s.user.email === "attendant@isms.co.ke");
+    expect(target).toBeDefined();
+
+    const revokeRes = await request(app)
+      .delete(`/api/v1/auth/sessions/${target.id}`)
+      .set("Authorization", `Bearer ${managerLogin.body.data.accessToken}`);
+    expect(revokeRes.status).toBe(200);
+
+    // The attendant's refresh cookie for that session no longer works.
+    const refreshRes = await request(app)
+      .post("/api/v1/auth/refresh")
+      .set("Cookie", attendantLogin.headers["set-cookie"]);
+    expect(refreshRes.status).toBe(401);
+  });
+
+  test("Attendant (no settings.sessions.manage) gets 403 from GET /auth/sessions/all", async () => {
+    const attendantLogin = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+
+    const res = await request(app)
+      .get("/api/v1/auth/sessions/all")
+      .set("Authorization", `Bearer ${attendantLogin.body.data.accessToken}`);
+    expect(res.status).toBe(403);
   });
 
   test("Admin force-logout revokes every active session for a user", async () => {

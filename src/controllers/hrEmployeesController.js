@@ -515,6 +515,7 @@ async function listAllDisciplinaryRecords(req, res, next) {
           select: {
             id: true,
             employeeNumber: true,
+            name: true,
             user: { select: { id: true, name: true } },
             department: { select: { id: true, name: true } },
           },

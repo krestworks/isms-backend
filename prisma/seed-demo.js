@@ -445,7 +445,13 @@ async function seedHR(ctx, users) {
     // A couple of leave requests per station (mixed statuses, incl. one active today)
     for (let i = 0; i < Math.min(4, stationEmployees.length); i++) {
       const emp = pick(stationEmployees);
-      const lt = pick(leaveTypes);
+      // Only pick a leave type this employee actually has a balance for — a
+      // gender-restricted type (Maternity/Paternity) picked for the wrong
+      // gender has no matching LeaveBalance row (see the balance-creation loop
+      // above), which made approving the seeded leave fail with a Prisma
+      // "record not found" error on the balance update.
+      const eligibleTypes = leaveTypes.filter(t => !t.genderRestriction || t.genderRestriction === emp.gender);
+      const lt = pick(eligibleTypes);
       const start = i === 0 ? daysAgo(1) : daysAgo(rnd(-10, 25));
       const days = rnd(1, 5);
       const end = new Date(start); end.setDate(end.getDate() + days);

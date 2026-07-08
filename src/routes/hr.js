@@ -119,7 +119,9 @@ router.post  ("/leaves",                    requirePermission("hr.leaves.view"),
 router.get   ("/leaves/export",             requirePermission("hr.leaves.view"),    leaves.exportLeaves);
 router.post  ("/leaves/adjust-balance",     requirePermission("hr.leaves.manage"),  leaves.adjustLeaveBalance);
 router.get   ("/leaves/:id",                requirePermission("hr.leaves.view"),    leaves.getLeaveRequest);
-router.get   ("/leaves/:id/slip",           requirePermission("hr.leaves.view"),    leaves.getLeaveSlip);
+// No requirePermission — getLeaveSlip does its own access check (HR/manager OR
+// the request's own employee), same pattern as the /self/leaves/* routes below.
+router.get   ("/leaves/:id/slip",                                                    leaves.getLeaveSlip);
 router.put   ("/leaves/:id/approve",        requirePermission("hr.leaves.approve"), approveLeaveRules, validate, leaves.approveLeaveRequest);
 router.put   ("/leaves/:id/adjust",         requirePermission("hr.leaves.approve"), leaves.adjustLeaveRequest);
 router.put   ("/leaves/:id/cancel",         requirePermission("hr.leaves.view"),    leaves.cancelLeaveRequest);
@@ -155,6 +157,9 @@ router.post  ("/payroll/run",          requirePermission("hr.payroll.process"), 
 router.post  ("/payroll/bulk-create",        requirePermission("hr.payroll.process"), payroll.bulkCreatePayroll);
 router.put   ("/payroll/bulk-status",        requirePermission("hr.payroll.process"), payroll.bulkUpdateStatus);
 router.post  ("/payroll/bulk-send-payslips", requirePermission("hr.payroll.view"),    payroll.bulkSendPayslips);
+// Must come before /payroll/:id so "batches" isn't captured as an :id param.
+router.get   ("/payroll/batches",                requirePermission("hr.payroll.view"),    payroll.listPayrollBatches);
+router.get   ("/payroll/batches/:id",            requirePermission("hr.payroll.view"),    payroll.getPayrollBatch);
 router.get   ("/payroll",                        requirePermission("hr.payroll.view"),    payroll.listPayrolls);
 router.post  ("/payroll",                        requirePermission("hr.payroll.process"), payroll.createPayroll);
 router.post  ("/payroll/:id/send-payslip",       requirePermission("hr.payroll.view"),    payroll.sendPayslip);
@@ -190,5 +195,10 @@ router.put   ("/recruitment/applications/:id/notes",     requirePermission("hr.r
 router.post  ("/recruitment/applications/:id/screen",   requirePermission("hr.recruitment.manage"),  recruitment.screenApplicationAI);
 router.post  ("/recruitment/applications/:id/questions", requirePermission("hr.recruitment.manage"),  recruitment.generateInterviewQuestions);
 router.post  ("/recruitment/jobs/:id/batch-screen",     requirePermission("hr.recruitment.manage"),  recruitment.batchScreenAI);
+
+// Careers API keys (external embed access — Settings → Recruitment → API Access)
+router.get   ("/recruitment/api-keys",     requirePermission("hr.recruitment.manage"), recruitment.listCareersApiKeys);
+router.post  ("/recruitment/api-keys",     requirePermission("hr.recruitment.manage"), recruitment.createCareersApiKey);
+router.delete("/recruitment/api-keys/:id", requirePermission("hr.recruitment.manage"), recruitment.revokeCareersApiKey);
 
 module.exports = router;

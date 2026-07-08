@@ -23,6 +23,7 @@ const {
   clearPin,
   verifyPin,
   listSessions,
+  listAllSessions,
   revokeSession,
 } = require("../controllers/authController");
 const {
@@ -93,6 +94,7 @@ router.post( "/pin/verify",       authenticate,                                 
 
 // Active sessions (self-service — see other devices, revoke one)
 router.get(   "/sessions",        authenticate,                                   listSessions);
+router.get(   "/sessions/all",    authenticate,                                   listAllSessions);
 router.delete("/sessions/:id",    authenticate,                                   revokeSession);
 
 module.exports = router;

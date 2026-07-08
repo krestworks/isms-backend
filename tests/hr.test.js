@@ -631,3 +631,74 @@ describe("HR Attendance", () => {
     expect(Array.isArray(res.body.data)).toBe(true);
   });
 });
+
+// ── Payroll batches ───────────────────────────────────────────────────────────
+
+describe("HR Payroll batches", () => {
+  const month = "2025-11"; // arbitrary month unused by any other test in this file
+  let batchId;
+
+  test("bulk-create groups its records into a new PayrollBatch", async () => {
+    expect(employeeId).toBeDefined();
+
+    const res = await request(app)
+      .post("/api/v1/hr/payroll/bulk-create")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId)
+      .send({
+        month,
+        scope: "All Employees",
+        rows: [{
+          employeeId, name: "Test Employee", basicSalary: 30000,
+          houseAllowance: 0, transportAllowance: 0, overtimePay: 0, benefitInKind: 0,
+          nhif: 825, nssf: 1080, paye: 0, otherDeductions: 0,
+        }],
+      });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.created).toBe(1);
+    expect(res.body.data.batchId).toBeDefined();
+    batchId = res.body.data.batchId;
+  });
+
+  test("GET /hr/payroll/batches lists the new batch, marked processed", async () => {
+    const res = await request(app)
+      .get(`/api/v1/hr/payroll/batches?month=${month}`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId);
+
+    expect(res.status).toBe(200);
+    const batch = res.body.data.find(b => b.id === batchId);
+    expect(batch).toBeDefined();
+    expect(batch.status).toBe("processed");
+    expect(batch.recordCount).toBe(1);
+    expect(batch.scope).toBe("All Employees");
+  });
+
+  test("GET /hr/payroll/batches/:id returns only that batch's records", async () => {
+    const res = await request(app)
+      .get(`/api/v1/hr/payroll/batches/${batchId}`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.records.length).toBe(1);
+    expect(res.body.data.records[0].employeeId).toBe(employeeId);
+    expect(res.body.data.records[0].batchId).toBe(batchId);
+  });
+
+  test("a second bulk-create for the same month+employee skips (already exists) rather than double-creating", async () => {
+    const res = await request(app)
+      .post("/api/v1/hr/payroll/bulk-create")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId)
+      .send({
+        month,
+        rows: [{ employeeId, name: "Test Employee", basicSalary: 30000, nhif: 825, nssf: 1080, paye: 0 }],
+      });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.created).toBe(0);
+    expect(res.body.data.skipped).toBe(1);
+  });
+});

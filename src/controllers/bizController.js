@@ -44,6 +44,7 @@ async function getBusiness(req, res) {
   try {
     const b = await prisma.bizBusiness.findUnique({ where: { id: req.params.id } });
     if (!b) return err(res, "Not found", 404);
+    if (!await canAccessStation(req, b.stationId)) return err(res, "Access denied", 403);
     ok(res, b);
   } catch (e) { err(res, e.message); }
 }
@@ -51,6 +52,7 @@ async function getBusiness(req, res) {
 async function createBusiness(req, res) {
   try {
     const stationId = await resolveStation(req);
+    if (!stationId) return err(res, "A specific station must be selected to enable a business", 422);
     const { type, name, taxRate, currency, kraPin, receiptHeader, receiptFooter } = req.body;
     if (!type || !name) return err(res, "type and name required", 400);
     const b = await prisma.bizBusiness.create({
@@ -62,13 +64,22 @@ async function createBusiness(req, res) {
 
 async function updateBusiness(req, res) {
   try {
-    const b = await prisma.bizBusiness.update({ where: { id: req.params.id }, data: req.body });
+    const existing = await prisma.bizBusiness.findUnique({ where: { id: req.params.id }, select: { stationId: true } });
+    if (!existing) return err(res, "Not found", 404);
+    if (!await canAccessStation(req, existing.stationId)) return err(res, "Access denied", 403);
+    // stationId is never editable via this endpoint — a business can't be
+    // reassigned to a different branch/location after creation.
+    const { stationId, ...data } = req.body;
+    const b = await prisma.bizBusiness.update({ where: { id: req.params.id }, data });
     ok(res, b);
   } catch (e) { err(res, e.message); }
 }
 
 async function deleteBusiness(req, res) {
   try {
+    const existing = await prisma.bizBusiness.findUnique({ where: { id: req.params.id }, select: { stationId: true } });
+    if (!existing) return err(res, "Not found", 404);
+    if (!await canAccessStation(req, existing.stationId)) return err(res, "Access denied", 403);
     await prisma.bizBusiness.delete({ where: { id: req.params.id } });
     ok(res, { id: req.params.id });
   } catch (e) { err(res, e.message); }

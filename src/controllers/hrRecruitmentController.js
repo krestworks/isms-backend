@@ -1,4 +1,5 @@
 "use strict";
+const crypto = require("crypto");
 const prisma = require("../config/prisma");
 const { resolveStation, canAccessStation, stationScopeWhere } = require("../middleware/station");
 
@@ -576,44 +577,79 @@ Return ONLY JSON: {"score":<0-100>,"recommendation":"Shortlist"|"Interview"|"Hol
 
 // ── Public facing API (exposed to company website) ────────────────────────────
 
+async function listPublishedJobsForAccount(accountId, query = {}) {
+  const { employmentType, departmentId, remote } = query;
+
+  // Resolve all station IDs that belong to this business account
+  const accountStations = await prisma.station.findMany({
+    where: { accountId },
+    select: { id: true },
+  });
+  const stationIds = accountStations.map(s => s.id);
+  if (stationIds.length === 0) return [];
+
+  const where = { status: "Published", stationId: { in: stationIds } };
+  if (employmentType)    where.employmentType  = employmentType;
+  if (departmentId)      where.departmentId    = departmentId;
+  if (remote === "true") where.isRemote        = true;
+
+  // Only show jobs not past their closing date
+  where.OR = [
+    { closingDate: null },
+    { closingDate: { gte: new Date() } },
+  ];
+
+  return prisma.job.findMany({
+    where,
+    select: {
+      id: true, jobCode: true, stationId: true, title: true,
+      description: true, requirements: true, responsibilities: true,
+      salaryMin: true, salaryMax: true, currency: true,
+      employmentType: true, location: true, isRemote: true,
+      slots: true, closingDate: true, publishedAt: true, tags: true,
+      department: { select: { id: true, name: true } },
+      _count: { select: { applications: true } },
+    },
+    orderBy: { publishedAt: "desc" },
+  });
+}
+
 async function publicListJobs(req, res, next) {
   try {
-    const { accountId } = req.params;
-    const { employmentType, departmentId, remote } = req.query;
+    const jobs = await listPublishedJobsForAccount(req.params.accountId, req.query);
+    res.json({ success: true, data: jobs, total: jobs.length });
+  } catch (err) { next(err); }
+}
 
-    // Resolve all station IDs that belong to this business account
-    const accountStations = await prisma.station.findMany({
-      where: { accountId },
-      select: { id: true },
-    });
-    const stationIds = accountStations.map(s => s.id);
-    if (stationIds.length === 0) return res.json({ success: true, data: [], total: 0 });
+// ── GET /public/embed/:accountId/jobs — external-site embed, key-gated ────────
+// Requires "Authorization: Bearer <key>" where <key> was generated in
+// Settings → Recruitment → API Access. The key is scoped to one exact origin
+// (checked against the Origin/Referer header) and expires — a leaked key only
+// works from the one site it was issued for, until its expiry date.
 
-    const where = { status: "Published", stationId: { in: stationIds } };
-    if (employmentType)    where.employmentType  = employmentType;
-    if (departmentId)      where.departmentId    = departmentId;
-    if (remote === "true") where.isRemote        = true;
+async function embedListJobs(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization || "";
+    const raw = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
+    if (!raw) return res.status(401).json({ success: false, message: "Missing API key" });
 
-    // Only show jobs not past their closing date
-    where.OR = [
-      { closingDate: null },
-      { closingDate: { gte: new Date() } },
-    ];
+    const tokenHash = crypto.createHash("sha256").update(raw).digest("hex");
+    const key = await prisma.careersApiKey.findUnique({ where: { tokenHash } });
+    if (!key || key.revoked || key.accountId !== req.params.accountId) {
+      return res.status(401).json({ success: false, message: "Invalid API key" });
+    }
+    if (key.expiresAt < new Date()) {
+      return res.status(401).json({ success: false, message: "API key has expired" });
+    }
 
-    const jobs = await prisma.job.findMany({
-      where,
-      select: {
-        id: true, jobCode: true, stationId: true, title: true,
-        description: true, requirements: true, responsibilities: true,
-        salaryMin: true, salaryMax: true, currency: true,
-        employmentType: true, location: true, isRemote: true,
-        slots: true, closingDate: true, publishedAt: true, tags: true,
-        department: { select: { id: true, name: true } },
-        _count: { select: { applications: true } },
-      },
-      orderBy: { publishedAt: "desc" },
-    });
+    const origin = req.headers.origin || (req.headers.referer ? new URL(req.headers.referer).origin : null);
+    if (!origin || origin !== key.allowedOrigin) {
+      return res.status(403).json({ success: false, message: "This key is not authorized for this origin" });
+    }
 
+    prisma.careersApiKey.update({ where: { id: key.id }, data: { lastUsedAt: new Date() } }).catch(() => {});
+
+    const jobs = await listPublishedJobsForAccount(req.params.accountId, req.query);
     res.json({ success: true, data: jobs, total: jobs.length });
   } catch (err) { next(err); }
 }
@@ -742,6 +778,67 @@ async function generateJobPostAI(req, res, next) {
   } catch (err) { next(err); }
 }
 
+// ── Careers API Keys — admin-generated, for embedding the job board on an ─────
+// external site (Settings → Recruitment → API Access). See embedListJobs above
+// for how these are checked at request time.
+
+async function listCareersApiKeys(req, res, next) {
+  try {
+    const accountId = req.user.accountId;
+    if (!accountId) return res.status(422).json({ success: false, message: "Not associated with a business account" });
+    const keys = await prisma.careersApiKey.findMany({
+      where: { accountId },
+      orderBy: { createdAt: "desc" },
+      select: { id: true, name: true, allowedOrigin: true, expiresAt: true, lastUsedAt: true, revoked: true, createdAt: true },
+    });
+    res.json({ success: true, data: keys });
+  } catch (err) { next(err); }
+}
+
+async function createCareersApiKey(req, res, next) {
+  try {
+    const accountId = req.user.accountId;
+    if (!accountId) return res.status(422).json({ success: false, message: "Not associated with a business account" });
+
+    const { name, allowedOrigin, expiresAt } = req.body;
+    if (!name || !allowedOrigin || !expiresAt) {
+      return res.status(422).json({ success: false, message: "name, allowedOrigin, and expiresAt are required" });
+    }
+    let originUrl;
+    try { originUrl = new URL(allowedOrigin).origin; }
+    catch { return res.status(422).json({ success: false, message: "allowedOrigin must be a valid URL, e.g. https://example.com" }); }
+
+    const expiry = new Date(expiresAt);
+    if (Number.isNaN(expiry.getTime()) || expiry <= new Date()) {
+      return res.status(422).json({ success: false, message: "expiresAt must be a valid future date" });
+    }
+
+    const rawKey    = crypto.randomBytes(32).toString("hex");
+    const tokenHash = crypto.createHash("sha256").update(rawKey).digest("hex");
+
+    const key = await prisma.careersApiKey.create({
+      data: { accountId, name, tokenHash, allowedOrigin: originUrl, expiresAt: expiry, createdBy: req.user.sub },
+    });
+
+    // rawKey is only ever returned here — only the hash is persisted.
+    res.status(201).json({
+      success: true,
+      message: "API key created — copy it now, it will not be shown again",
+      data: { id: key.id, name: key.name, allowedOrigin: key.allowedOrigin, expiresAt: key.expiresAt, key: rawKey },
+    });
+  } catch (err) { next(err); }
+}
+
+async function revokeCareersApiKey(req, res, next) {
+  try {
+    const accountId = req.user.accountId;
+    const key = await prisma.careersApiKey.findUnique({ where: { id: req.params.id } });
+    if (!key || key.accountId !== accountId) return res.status(404).json({ success: false, message: "API key not found" });
+    await prisma.careersApiKey.update({ where: { id: key.id }, data: { revoked: true } });
+    res.json({ success: true, message: "API key revoked" });
+  } catch (err) { next(err); }
+}
+
 module.exports = {
   // Internal
   listJobs, createJob, getJob, updateJob, publishJob, closeJob, deleteJob,
@@ -749,5 +846,7 @@ module.exports = {
   screenApplicationAI, generateInterviewQuestions, batchScreenAI,
   generateJobPostAI,
   // Public (no auth — mounted separately)
-  publicListJobs, publicGetJob, publicApply,
+  publicListJobs, publicGetJob, publicApply, embedListJobs,
+  // Careers API keys (external embed access)
+  listCareersApiKeys, createCareersApiKey, revokeCareersApiKey,
 };
