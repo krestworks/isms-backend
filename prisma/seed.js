@@ -96,8 +96,11 @@ const ALL_PERMISSIONS = [
   { code: "carwash.queue.manage",           category: "carwash",       description: "Add, assign, and update vehicle queue" },
   { code: "carwash.packages.view",          category: "carwash",       description: "View carwash packages" },
   { code: "carwash.packages.manage",        category: "carwash",       description: "Create and edit wash packages and pricing" },
+  { code: "carwash.bookings.view",           category: "carwash",       description: "View advance bookings" },
   { code: "carwash.bookings.create",        category: "carwash",       description: "Create advance bookings" },
   { code: "carwash.bookings.cancel",        category: "carwash",       description: "Cancel a booking" },
+  { code: "carwash.staff.view",              category: "carwash",       description: "View carwash staff roster" },
+  { code: "carwash.staff.manage",            category: "carwash",       description: "Add, edit and remove carwash staff" },
   { code: "carwash.sales.view",             category: "carwash",       description: "View carwash sales" },
   { code: "carwash.sales.record",           category: "carwash",       description: "Record carwash payment" },
   { code: "carwash.sales.void",             category: "carwash",       description: "Void a carwash sale" },
@@ -112,8 +115,12 @@ const ALL_PERMISSIONS = [
   { code: "auto.jobs.update",               category: "auto",          description: "Update job card status and notes" },
   { code: "auto.services.view",             category: "auto",          description: "View auto services (legacy)" },
   { code: "auto.services.record",           category: "auto",          description: "Record auto services (legacy)" },
+  { code: "auto.pricing.view",               category: "auto",          description: "View auto service pricing" },
   { code: "auto.pricing.manage",            category: "auto",          description: "Set and edit service pricing" },
+  { code: "auto.parts.view",                 category: "auto",          description: "View auto parts inventory" },
   { code: "auto.inventory.manage",          category: "auto",          description: "Manage parts inventory" },
+  { code: "auto.technicians.view",           category: "auto",          description: "View technician roster" },
+  { code: "auto.technicians.manage",         category: "auto",          description: "Add, edit and remove technicians" },
   { code: "auto.invoices.issue",            category: "auto",          description: "Create auto service invoice" },
   { code: "auto.payments.collect",          category: "auto",          description: "Record payment for auto invoice" },
   { code: "auto.billing.view",              category: "auto",          description: "View auto billing (legacy)" },
@@ -127,7 +134,10 @@ const ALL_PERMISSIONS = [
   { code: "clients.create",                 category: "clients",       description: "Create new client record" },
   { code: "clients.edit",                   category: "clients",       description: "Edit client profile" },
   { code: "clients.history.view",           category: "clients",       description: "View client purchase history" },
+  { code: "clients.coupons.view",           category: "clients",       description: "View client coupons" },
   { code: "clients.coupons.issue",          category: "clients",       description: "Issue coupons to clients" },
+  { code: "clients.orders.view",            category: "clients",       description: "View client orders" },
+  { code: "clients.orders.manage",          category: "clients",       description: "Create, edit and cancel client orders" },
   { code: "clients.loyalty.manage",         category: "clients",       description: "Manage loyalty points" },
   { code: "clients.credit.manage",          category: "clients",       description: "Set credit limits and suspend accounts" },
   { code: "clients.statement.export",       category: "clients",       description: "Generate client account statement" },
@@ -156,11 +166,29 @@ const ALL_PERMISSIONS = [
   { code: "finance.reports.export",         category: "finance",       description: "Export financial reports" },
   { code: "finance.reconciliation.submit",  category: "finance",       description: "Submit shift cash reconciliation" },
   { code: "finance.reconciliation.approve", category: "finance",       description: "Approve submitted reconciliation" },
+  { code: "finance.revenue.record",          category: "finance",       description: "Record and edit manual revenue entries" },
   { code: "finance.expenses.view",          category: "finance",       description: "View expenses" },
   { code: "finance.expenses.create",        category: "finance",       description: "Create expenses" },
   { code: "finance.expenses.approve",       category: "finance",       description: "Approve expenses" },
+  { code: "finance.budgets.manage",          category: "finance",       description: "Set and edit module budgets" },
   { code: "finance.payroll.view",           category: "finance",       description: "View payroll" },
   { code: "finance.payroll.manage",         category: "finance",       description: "Manage payroll" },
+
+  // ── reports (report templates, generated & scheduled reports) ────────────
+  { code: "reports.templates.view",         category: "reports",       description: "View report templates" },
+  { code: "reports.templates.manage",       category: "reports",       description: "Create and edit report templates" },
+  { code: "reports.generated.view",         category: "reports",       description: "View and download generated reports" },
+  { code: "reports.generated.create",       category: "reports",       description: "Generate/export new reports" },
+  { code: "reports.scheduled.view",         category: "reports",       description: "View scheduled report jobs" },
+  { code: "reports.scheduled.manage",       category: "reports",       description: "Create and edit scheduled report jobs" },
+
+  // ── inventory (central supplier/item/PO/GRN registry) ────────────────────
+  { code: "inventory.view",                 category: "inventory",     description: "View inventory dashboard, items, movements, POs and GRNs" },
+  { code: "inventory.items.manage",         category: "inventory",     description: "Create and edit inventory items" },
+  { code: "inventory.adjust",               category: "inventory",     description: "Manually adjust item stock levels" },
+  { code: "inventory.suppliers.manage",     category: "inventory",     description: "Create and edit inventory suppliers" },
+  { code: "inventory.po.manage",            category: "inventory",     description: "Create and edit purchase orders" },
+  { code: "inventory.receive",              category: "inventory",     description: "Create and post goods receipts" },
 
   // ── HR ────────────────────────────────────────────────────────────────────
   { code: "hr.staff.view",                  category: "hr",            description: "View staff directory" },
@@ -225,6 +253,9 @@ const ALL_PERMISSIONS = [
   { code: "notifications.view",             category: "notifications", description: "View notifications" },
   { code: "notifications.manage",           category: "notifications", description: "Manage notifications" },
   { code: "notifications.sms.send",         category: "notifications", description: "Trigger manual SMS via Africa's Talking" },
+
+  // ── audit ─────────────────────────────────────────────────────────────────
+  { code: "audit.view",                     category: "audit",        description: "View the per-module audit/history trail" },
 ];
 
 const ALL_CODES = ALL_PERMISSIONS.map(p => p.code);
@@ -252,10 +283,14 @@ const ACCOUNTANT_CODES = [
   "settings.view",
   "finance.reports.view", "finance.reports.export",
   "finance.reconciliation.submit", "finance.reconciliation.approve",
+  "finance.revenue.record",
   "finance.expenses.view", "finance.expenses.create", "finance.expenses.approve",
   "finance.payroll.view",
+  "reports.templates.view", "reports.generated.view", "reports.scheduled.view",
+  "inventory.view",
   "clients.view", "clients.create", "clients.edit",
   "clients.history.view", "clients.statement.export",
+  "clients.coupons.view", "clients.orders.view",
   "pos.sales.view", "pos.reports.view",
   "hr.staff.view", "hr.shifts.view", "hr.attendance.view", "hr.leaves.view",
   "hr.payroll.view", "hr.payroll.export",
@@ -270,6 +305,7 @@ const ACCOUNTANT_CODES = [
   "business.sales.view", "business.expenses.view", "business.expenses.record",
   "business.reports.view",
   "notifications.view",
+  "audit.view",
 ];
 
 // Codes for the Attendant role (fuel-specific + basic)
@@ -486,6 +522,7 @@ async function main() {
           email: u.email,
           password: hashed,
           name: u.name,
+          phone: u.phone,
           employeeId: u.employeeId,
           activeRole: u.activeRole,
           status: u.status,
@@ -497,6 +534,7 @@ async function main() {
     } else {
       const updateData = { activeRole: u.activeRole, isEmployee: u.isEmployee };
       if (belongsToAccount && !user.accountId) updateData.accountId = account.id;
+      if (!user.phone && u.phone) updateData.phone = u.phone;
       console.log(`  Exists:  ${u.email} (updating)`);
       user = await prisma.user.update({
         where: { id: user.id },
@@ -556,6 +594,13 @@ async function main() {
   console.log("  Attendant:  attendant@isms.co.ke  / Attend@1234     (activeRole: Attendant)");
 }
 
-main()
-  .catch(err => { console.error(err); process.exit(1); })
-  .finally(() => prisma.$disconnect());
+module.exports = { main, prisma };
+
+// Only auto-run when executed directly (`node prisma/seed.js`).
+// When required by another script (e.g. seed-demo.js), the caller controls
+// the lifecycle so the base bootstrap can run as a step inside a larger seed.
+if (require.main === module) {
+  main()
+    .catch(err => { console.error(err); process.exit(1); })
+    .finally(() => prisma.$disconnect());
+}

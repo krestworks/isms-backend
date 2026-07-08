@@ -842,18 +842,48 @@ model WaterInvoice {
 }
 
 model AuditLog {
-  id        String   @id @default(cuid())
-  userId    String
-  action    String
-  subject   String
-  detail    String   @db.Text
-  ipAddress String?
-  userAgent String?  @db.Text
-  createdAt DateTime @default(now())
+  id         String   @id @default(cuid())
+  userId     String
+  action     String
+  subject    String
+  detail     String   @db.Text
+  ipAddress  String?
+  userAgent  String?  @db.Text
+  module     String?  // "fuel" | "lpg" | "water" | "carwash" | "business" | "hr" | ... — null for legacy auth-only rows
+  entityType String?  // e.g. "FuelSale", "ApprovalRequest"
+  entityId   String?
+  createdAt  DateTime @default(now())
 
   user User @relation(fields: [userId], references: [id])
 
-  @@index([createdAt])    // time-range queries and compliance reports
+  @@index([createdAt])       // time-range queries and compliance reports
+  @@index([module, createdAt]) // per-module scoped history
+}
+
+// Two-person approval workflow for sensitive/destructive actions (Tier 1).
+// A registered action (see backend/src/services/approvalService.js) is requested
+// by one user and must be approved by a DIFFERENT user before it executes.
+model ApprovalRequest {
+  id              String    @id @default(cuid())
+  module          String    // "fuel" | "lpg" | "water" | "carwash" | "business" | ...
+  actionKey       String    // permission code, e.g. "fuel.sales.void" — doubles as the registry key
+  entityType      String    // e.g. "FuelSale"
+  entityId        String
+  stationId       String?
+  reason          String?   @db.Text
+  status          String    @default("pending") // pending | approved | rejected
+  requestedBy     String
+  requestedByName String
+  requestedAt     DateTime  @default(now())
+  approvedBy      String?
+  approvedByName  String?
+  approvedAt      DateTime?
+  rejectionReason String?   @db.Text
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([module, status])
+  @@index([entityType, entityId])
 }
 
 // ── Automotive ────────────────────────────────────────────────────────────────
@@ -1505,6 +1535,11 @@ model InventoryItem {
   expiryDate   DateTime?
   status       String   @default("active")
   imageUrl     String?  @db.LongText
+  // Links this central item to the module-owned row it mirrors (e.g. a
+  // BizProduct, AutoPart, or FuelTank). Null = a centrally-managed item with
+  // no module counterpart. See backend/src/services/inventorySyncService.js.
+  sourceModule String?  // "business" | "auto" | "fuel"
+  sourceId     String?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
@@ -1513,6 +1548,7 @@ model InventoryItem {
   movements StockMovement[]
 
   @@unique([name, stationId])
+  @@unique([sourceModule, sourceId])
 }
 
 // Purchase Order

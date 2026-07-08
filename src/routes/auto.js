@@ -1,39 +1,41 @@
 "use strict";
 const { Router } = require("express");
 const { authenticate } = require("../middleware/auth");
+const { requirePermission } = require("../middleware/authorize");
+const { requestAction } = require("../controllers/approvalsController");
 const c = require("../controllers/autoController");
 
 const router = Router();
 router.use(authenticate);
 
-router.get("/service-records",       c.listServiceRecords);
-router.post("/service-records",      c.createServiceRecord);
-router.put("/service-records/:id",   c.updateServiceRecord);
-router.delete("/service-records/:id",c.deleteServiceRecord);
+router.get("/service-records",       requirePermission("auto.jobs.view"),   c.listServiceRecords);
+router.post("/service-records",      requirePermission("auto.jobs.create"), c.createServiceRecord);
+router.put("/service-records/:id",   requirePermission("auto.jobs.update"), c.updateServiceRecord);
+router.delete("/service-records/:id",requirePermission("auto.jobs.update"), requestAction("AutoServiceRecord"));
 
-router.get("/bills",       c.listBills);
-router.post("/bills",      c.createBill);
-router.put("/bills/:id",   c.updateBill);
-router.delete("/bills/:id",c.deleteBill);
+router.get("/bills",       requirePermission("auto.billing.view"),   c.listBills);
+router.post("/bills",      requirePermission("auto.billing.manage"), c.createBill);
+router.put("/bills/:id",   requirePermission("auto.billing.manage"), c.updateBill);
+router.delete("/bills/:id",requirePermission("auto.billing.manage"), requestAction("AutoBill"));
 
-router.get("/invoices",       c.listInvoices);
-router.post("/invoices",      c.createInvoice);
-router.put("/invoices/:id",   c.updateInvoice);
-router.delete("/invoices/:id",c.deleteInvoice);
+router.get("/invoices",       requirePermission("auto.billing.view"),   c.listInvoices);
+router.post("/invoices",      requirePermission("auto.invoices.issue"), c.createInvoice);
+router.put("/invoices/:id",   requirePermission("auto.invoices.issue"), c.updateInvoice);
+router.delete("/invoices/:id",requirePermission("auto.invoices.issue"), requestAction("AutoInvoice"));
 
-router.get("/parts",       c.listParts);
-router.post("/parts",      c.createPart);
-router.put("/parts/:id",   c.updatePart);
-router.delete("/parts/:id",c.deletePart);
+router.get("/parts",       requirePermission("auto.parts.view"),      c.listParts);
+router.post("/parts",      requirePermission("auto.inventory.manage"),c.createPart);
+router.put("/parts/:id",   requirePermission("auto.inventory.manage"),c.updatePart);
+router.delete("/parts/:id",requirePermission("auto.inventory.manage"),c.deletePart);
 
-router.get("/pricing",       c.listPricing);
-router.post("/pricing",      c.createPricing);
-router.put("/pricing/:id",   c.updatePricing);
-router.delete("/pricing/:id",c.deletePricing);
+router.get("/pricing",       requirePermission("auto.pricing.view"),   c.listPricing);
+router.post("/pricing",      requirePermission("auto.pricing.manage"), c.createPricing);
+router.put("/pricing/:id",   requirePermission("auto.pricing.manage"), c.updatePricing);
+router.delete("/pricing/:id",requirePermission("auto.pricing.manage"), c.deletePricing);
 
-router.get("/technicians",       c.listTechnicians);
-router.post("/technicians",      c.createTechnician);
-router.put("/technicians/:id",   c.updateTechnician);
-router.delete("/technicians/:id",c.deleteTechnician);
+router.get("/technicians",       requirePermission("auto.technicians.view"),   c.listTechnicians);
+router.post("/technicians",      requirePermission("auto.technicians.manage"), c.createTechnician);
+router.put("/technicians/:id",   requirePermission("auto.technicians.manage"), c.updateTechnician);
+router.delete("/technicians/:id",requirePermission("auto.technicians.manage"), c.deleteTechnician);
 
 module.exports = router;

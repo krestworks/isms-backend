@@ -2,6 +2,7 @@
 const { Router } = require("express");
 const { authenticate } = require("../middleware/auth");
 const { requirePermission } = require("../middleware/authorize");
+const { requestAction } = require("../controllers/approvalsController");
 const {
   listPermissions,
   getUserPermissions,
@@ -10,7 +11,6 @@ const {
   listRoles,
   createRole,
   updateRole,
-  deleteRole,
 } = require("../controllers/permissionsController");
 
 const router = Router();
@@ -24,7 +24,7 @@ router.get("/", requirePermission("settings.permissions.manage"), listPermission
 router.get("/roles",        requirePermission("settings.permissions.manage"), listRoles);
 router.post("/roles",       requirePermission("settings.permissions.manage"), createRole);
 router.put("/roles/:id",    requirePermission("settings.permissions.manage"), updateRole);
-router.delete("/roles/:id", requirePermission("settings.permissions.manage"), deleteRole);
+router.delete("/roles/:id", requirePermission("settings.permissions.manage"), requestAction("Role"));
 
 router.get(
   "/stations/:stationId/users/:userId",

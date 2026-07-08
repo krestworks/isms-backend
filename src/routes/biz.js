@@ -2,6 +2,7 @@
 const { Router } = require("express");
 const { authenticate }       = require("../middleware/auth");
 const { requirePermission }  = require("../middleware/authorize");
+const { requestAction } = require("../controllers/approvalsController");
 const c = require("../controllers/bizController");
 
 const router = Router();
@@ -29,7 +30,7 @@ router.get   ("/products/barcode/:code", requirePermission("business.pos.record"
 router.get   ("/products",               requirePermission("business.products.view"),   c.listProducts);
 router.post  ("/products",               requirePermission("business.products.manage"), c.createProduct);
 router.put   ("/products/:id",           requirePermission("business.products.manage"), c.updateProduct);
-router.delete("/products/:id",           requirePermission("business.products.manage"), c.deleteProduct);
+router.delete("/products/:id",           requirePermission("business.products.manage"), requestAction("BizProduct"));
 router.post  ("/products/adjust-stock",  requirePermission("business.stock.adjust"),    c.adjustStock);
 router.post  ("/products/bulk-stock",    requirePermission("business.stock.adjust"),    c.bulkUpdateStock);
 
@@ -44,12 +45,12 @@ router.get   ("/purchase-orders",              requirePermission("business.order
 router.post  ("/purchase-orders",              requirePermission("business.orders.create"),  c.createPurchaseOrder);
 router.put   ("/purchase-orders/:id",          requirePermission("business.orders.create"),  c.updatePurchaseOrder);
 router.post  ("/purchase-orders/:id/receive",  requirePermission("business.orders.receive"), c.receivePurchaseOrder);
-router.delete("/purchase-orders/:id",          requirePermission("business.orders.create"),  c.deletePurchaseOrder);
+router.delete("/purchase-orders/:id",          requirePermission("business.orders.create"),  requestAction("BizPurchaseOrder"));
 
 // ── Sales (POS) ───────────────────────────────────────────────────────────────
 router.get   ("/sales",             requirePermission("business.sales.view"),  c.listSales);
 router.post  ("/sales",             requirePermission("business.pos.record"),  c.createSale);
-router.post  ("/sales/:id/void",    requirePermission("business.pos.void"),    c.voidSale);
+router.post  ("/sales/:id/void",    requirePermission("business.pos.void"),    requestAction("BizSale"));
 
 // ── Payments (Pesapal gateway) ────────────────────────────────────────────────
 router.post  ("/payments/initiate",                requirePermission("business.pos.record"), c.initiatePayment);
@@ -63,7 +64,7 @@ router.get   ("/stock-movements",   requirePermission("business.stock.view"), c.
 router.get   ("/expenses",          requirePermission("business.expenses.view"),   c.listExpenses);
 router.post  ("/expenses",          requirePermission("business.expenses.record"), c.createExpense);
 router.put   ("/expenses/:id",      requirePermission("business.expenses.record"), c.updateExpense);
-router.delete("/expenses/:id",      requirePermission("business.expenses.record"), c.deleteExpense);
+router.delete("/expenses/:id",      requirePermission("business.expenses.record"), requestAction("BizExpense"));
 
 // ── Tables (restaurant) ───────────────────────────────────────────────────────
 router.get   ("/tables",            requirePermission("business.restaurant.manage"), c.listTables);

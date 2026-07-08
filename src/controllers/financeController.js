@@ -48,11 +48,11 @@ async function updateRevenue(req, res) {
   } catch (e) { err(res, e.message); }
 }
 
-async function deleteRevenue(req, res) {
-  try {
-    await prisma.financeRevenue.delete({ where: { id: req.params.id } });
-    ok(res, { id: req.params.id });
-  } catch (e) { err(res, e.message); }
+// Core delete — extracted so it can run as the `execute` step of an approved
+// ApprovalRequest (see approvalRegistrations.js).
+async function deleteRevenueCore(id) {
+  await prisma.financeRevenue.delete({ where: { id } });
+  return { id };
 }
 
 // ── Expenses ──────────────────────────────────────────────────────────────────
@@ -96,11 +96,9 @@ async function updateExpense(req, res) {
   } catch (e) { err(res, e.message); }
 }
 
-async function deleteExpense(req, res) {
-  try {
-    await prisma.financeExpense.delete({ where: { id: req.params.id } });
-    ok(res, { id: req.params.id });
-  } catch (e) { err(res, e.message); }
+async function deleteExpenseCore(id) {
+  await prisma.financeExpense.delete({ where: { id } });
+  return { id };
 }
 
 // ── P&L Summary ───────────────────────────────────────────────────────────────
@@ -165,11 +163,9 @@ async function upsertBudget(req, res) {
   } catch (e) { err(res, e.message); }
 }
 
-async function deleteBudget(req, res) {
-  try {
-    await prisma.financeBudget.delete({ where: { id: req.params.id } });
-    ok(res, { id: req.params.id });
-  } catch (e) { err(res, e.message); }
+async function deleteBudgetCore(id) {
+  await prisma.financeBudget.delete({ where: { id } });
+  return { id };
 }
 
 // Variance: compare budgeted vs actual revenue/expenses for a month
@@ -206,4 +202,4 @@ async function getVariance(req, res) {
   } catch (e) { err(res, e.message); }
 }
 
-module.exports = { listRevenue, createRevenue, updateRevenue, deleteRevenue, listExpenses, createExpense, updateExpense, deleteExpense, getProfitLoss, listBudgets, upsertBudget, deleteBudget, getVariance };
+module.exports = { listRevenue, createRevenue, updateRevenue, deleteRevenueCore, listExpenses, createExpense, updateExpense, deleteExpenseCore, getProfitLoss, listBudgets, upsertBudget, deleteBudgetCore, getVariance };

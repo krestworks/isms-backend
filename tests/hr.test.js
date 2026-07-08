@@ -187,6 +187,8 @@ describe("HR Employee onboarding", () => {
         startDate: "2025-01-15",
         nationalId: "12345678",
         gender: "Male",
+        paymentMethod: "Cash",
+        basicSalary: 30000,
       });
 
     // If employee record already exists (seeded), expect 409 or 200

@@ -124,19 +124,13 @@ async function updateDocument(req, res, next) {
   } catch (err) { next(err); }
 }
 
-async function deleteDocument(req, res, next) {
-  try {
-    const doc = await prisma.employeeDocument.findUnique({ where: { id: req.params.id } });
-    if (!doc) return res.status(404).json({ success: false, message: "Document not found" });
-
-    const emp = await prisma.employee.findUnique({ where: { id: doc.employeeId } });
-    if (emp && !await canAccessStation(req, emp.stationId)) {
-      return res.status(403).json({ success: false, message: "Access denied" });
-    }
-
-    await prisma.employeeDocument.delete({ where: { id: req.params.id } });
-    res.json({ success: true, message: "Document deleted" });
-  } catch (err) { next(err); }
+// Core delete — extracted so it can run as the `execute` step of an approved
+// ApprovalRequest (see approvalRegistrations.js).
+async function deleteDocumentCore(id) {
+  const doc = await prisma.employeeDocument.findUnique({ where: { id } });
+  if (!doc) throw Object.assign(new Error("Document not found"), { status: 404 });
+  await prisma.employeeDocument.delete({ where: { id } });
+  return { id };
 }
 
 async function downloadDocument(req, res, next) {
@@ -152,4 +146,4 @@ async function downloadDocument(req, res, next) {
   } catch (err) { next(err); }
 }
 
-module.exports = { listDocuments, getDocument, createDocument, updateDocument, deleteDocument, downloadDocument };
+module.exports = { listDocuments, getDocument, createDocument, updateDocument, deleteDocumentCore, downloadDocument };

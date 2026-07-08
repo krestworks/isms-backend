@@ -320,18 +320,17 @@ async function updateRole(req, res, next) {
   } catch (err) { next(err); }
 }
 
-async function deleteRole(req, res, next) {
-  try {
-    const { id } = req.params;
-    const PROTECTED = ["Admin", "Manager", "Employee", "Attendant", "Accountant", "LocationHead"];
-    const role = await prisma.role.findUnique({ where: { id } });
-    if (!role) return res.status(404).json({ success: false, message: "Role not found" });
-    if (PROTECTED.includes(role.name)) {
-      return res.status(403).json({ success: false, message: "Cannot delete a built-in role" });
-    }
-    await prisma.role.delete({ where: { id } });
-    res.json({ success: true, data: { id } });
-  } catch (err) { next(err); }
+// Core delete — extracted so it can run as the `execute` step of an approved
+// ApprovalRequest (see approvalRegistrations.js).
+async function deleteRoleCore(id) {
+  const PROTECTED = ["Admin", "Manager", "Employee", "Attendant", "Accountant", "LocationHead"];
+  const role = await prisma.role.findUnique({ where: { id } });
+  if (!role) throw Object.assign(new Error("Role not found"), { status: 404 });
+  if (PROTECTED.includes(role.name)) {
+    throw Object.assign(new Error("Cannot delete a built-in role"), { status: 403 });
+  }
+  await prisma.role.delete({ where: { id } });
+  return { id };
 }
 
-module.exports = { listPermissions, getUserPermissions, updateUserPermissions, getPermissionMatrix, listRoles, createRole, updateRole, deleteRole };
+module.exports = { listPermissions, getUserPermissions, updateUserPermissions, getPermissionMatrix, listRoles, createRole, updateRole, deleteRoleCore };

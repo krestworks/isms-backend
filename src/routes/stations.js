@@ -2,9 +2,10 @@
 const { Router } = require("express");
 const { authenticate } = require("../middleware/auth");
 const { requirePermission } = require("../middleware/authorize");
+const { requestAction } = require("../controllers/approvalsController");
 const {
   listStations, createStation, getStation, updateStation,
-  deleteStation, restoreStation, purgeStation,
+  deleteStation, restoreStation,
   getStationModules, updateStationModule,
 } = require("../controllers/stationsController");
 
@@ -18,7 +19,7 @@ router.get(    "/:id",                    getStation);
 router.put(    "/:id",                    requirePermission("stations.manage"),  updateStation);
 router.delete( "/:id",                    requirePermission("stations.manage"),  deleteStation);
 router.post(   "/:id/restore",            requirePermission("stations.manage"),  restoreStation);
-router.delete( "/:id/purge",              requirePermission("stations.manage"),  purgeStation);
+router.delete( "/:id/purge",              requirePermission("stations.manage"),  requestAction("StationPurge"));
 router.get(    "/:id/modules",            getStationModules);                                    // auth only — controller enforces own-station for non-admins
 router.put(    "/:id/modules/:module",    requirePermission("stations.manage"),  updateStationModule);
 

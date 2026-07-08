@@ -155,19 +155,15 @@ async function updatePayroll(req, res, next) {
 
 // ── DELETE /hr/payroll/:id ────────────────────────────────────────────────────
 
-async function deletePayroll(req, res, next) {
-  try {
-    const { id } = req.params;
-    const rec = await prisma.payroll.findUnique({ where: { id } });
-    if (!rec) return res.status(404).json({ success: false, message: "Payroll record not found" });
-    if (!await canAccessStation(req, rec.stationId)) {
-      return res.status(403).json({ success: false, message: "Access denied" });
-    }
-    await prisma.payroll.delete({ where: { id } });
-    res.json({ success: true, data: { id } });
-  } catch (err) {
-    next(err);
-  }
+// Core delete — extracted so it can run as the `execute` step of an approved
+// ApprovalRequest (see approvalRegistrations.js). Station-access is now
+// covered by the approval engine's permission checks at request + approval
+// time (see hrEmployeesController.deleteEmployeeCore's comment).
+async function deletePayrollCore(id) {
+  const rec = await prisma.payroll.findUnique({ where: { id } });
+  if (!rec) throw Object.assign(new Error("Payroll record not found"), { status: 404 });
+  await prisma.payroll.delete({ where: { id } });
+  return { id };
 }
 
 // ── GET /hr/payroll/settings ──────────────────────────────────────────────────
@@ -763,7 +759,7 @@ async function bulkSendPayslips(req, res, next) {
 }
 
 module.exports = {
-  listPayrolls, createPayroll, updatePayroll, deletePayroll,
+  listPayrolls, createPayroll, updatePayroll, deletePayrollCore,
   getPayrollSettings, savePayrollSettings,
   getBanks, getBankBranches,
   bulkRunPayroll, bulkCreatePayroll, bulkUpdateStatus, sendPayslip, bulkSendPayslips,

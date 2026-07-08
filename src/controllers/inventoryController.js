@@ -1,6 +1,7 @@
 "use strict";
 const prisma = require("../config/prisma");
 const { hasPermission } = require("../services/permissionService");
+const inventorySync = require("../services/inventorySyncService");
 
 const ok  = (res, data, status = 200, meta) =>
   res.status(status).json(meta ? { success: true, data, meta } : { success: true, data });
@@ -80,12 +81,11 @@ exports.updateSupplier = async (req, res) => {
   } catch (e) { err(res, e.message, 500); }
 };
 
-exports.deleteSupplier = async (req, res) => {
-  try {
-    await prisma.supplier.delete({ where: { id: req.params.id } });
-    ok(res, null);
-  } catch (e) { err(res, e.message, 500); }
-};
+async function deleteSupplierCore(id) {
+  await prisma.supplier.delete({ where: { id } });
+  return { id };
+}
+exports.deleteSupplierCore = deleteSupplierCore;
 
 // ── Inventory Items ───────────────────────────────────────────────────────────
 
@@ -180,16 +180,16 @@ exports.updateItem = async (req, res) => {
         expiryDate:   expiryDate !== undefined ? (expiryDate ? new Date(expiryDate) : null) : undefined,
       },
     });
+    await inventorySync.pushToSource(data);
     ok(res, data);
   } catch (e) { err(res, e.message, 500); }
 };
 
-exports.deleteItem = async (req, res) => {
-  try {
-    await prisma.inventoryItem.delete({ where: { id: req.params.id } });
-    ok(res, null);
-  } catch (e) { err(res, e.message, 500); }
-};
+async function deleteItemCore(id) {
+  await prisma.inventoryItem.delete({ where: { id } });
+  return { id };
+}
+exports.deleteItemCore = deleteItemCore;
 
 // Adjust stock (manual adjustment or issue)
 exports.adjustStock = async (req, res) => {
@@ -214,6 +214,7 @@ exports.adjustStock = async (req, res) => {
         },
       }),
     ]);
+    await inventorySync.pushToSource(updated);
     ok(res, updated);
   } catch (e) { err(res, e.message, 500); }
 };
@@ -444,6 +445,7 @@ exports.postGRN = async (req, res) => {
     if (!grn) return err(res, "GRN not found", 404);
     if (grn.status === "posted") return err(res, "GRN already posted", 409);
 
+    const touchedItemIds = [];
     await prisma.$transaction(async (tx) => {
       // Update or create inventory items and log movements
       for (const item of grn.items) {
@@ -452,6 +454,7 @@ exports.postGRN = async (req, res) => {
           if (inv) {
             const newQty = inv.currentQty + item.receivedQty;
             await tx.inventoryItem.update({ where: { id: inv.id }, data: { currentQty: newQty } });
+            touchedItemIds.push(inv.id);
             await tx.stockMovement.create({
               data: {
                 stationId: grn.stationId, accountId: grn.accountId ?? null,
@@ -501,6 +504,11 @@ exports.postGRN = async (req, res) => {
         }
       }
     });
+
+    for (const itemId of touchedItemIds) {
+      const inv = await prisma.inventoryItem.findUnique({ where: { id: itemId } });
+      if (inv) await inventorySync.pushToSource(inv);
+    }
 
     const updated = await prisma.goodsReceipt.findUnique({
       where: { id: grn.id },

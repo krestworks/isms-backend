@@ -1,5 +1,6 @@
 const prisma = require("../config/prisma");
 const permissionService = require("../services/permissionService");
+const financeSync = require("../services/financeSyncService");
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -71,12 +72,11 @@ exports.updateProduction = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.deleteProduction = async (req, res) => {
-  try {
-    await prisma.waterProduction.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+async function deleteProductionCore(id) {
+  await prisma.waterProduction.delete({ where: { id } });
+  return { id };
+}
+exports.deleteProductionCore = deleteProductionCore;
 
 // ── Equipment ─────────────────────────────────────────────────────────────────
 
@@ -122,12 +122,11 @@ exports.updateEquipment = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.deleteEquipment = async (req, res) => {
-  try {
-    await prisma.waterEquipment.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+async function deleteEquipmentCore(id) {
+  await prisma.waterEquipment.delete({ where: { id } });
+  return { id };
+}
+exports.deleteEquipmentCore = deleteEquipmentCore;
 
 // ── Sales ─────────────────────────────────────────────────────────────────────
 
@@ -174,6 +173,15 @@ exports.createSale = async (req, res) => {
       data: { stationId, date: toISO(date), receiptNo: receiptNo(), customer, litres: l, pricePerLitre: p,
         discount: d, totalAmount: l * p - d, paymentMethod, paymentStatus, attendant }
     });
+
+    if (paymentStatus === "paid") {
+      await financeSync.postRevenue({
+        stationId, module: "Water", category: "Water Sales",
+        description: `Water sale — ${data.receiptNo}`, amount: data.totalAmount,
+        paymentMethod, reference: data.receiptNo,
+      });
+    }
+
     res.status(201).json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
@@ -194,12 +202,19 @@ exports.updateSale = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.voidSale = async (req, res) => {
-  try {
-    await prisma.waterSale.update({ where: { id: req.params.id }, data: { paymentStatus: "voided" } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+// Core void logic — extracted so it can run as the `execute` step of an
+// approved ApprovalRequest (see approvalRegistrations.js). Litres return to
+// available stock implicitly since voided sales are excluded from the
+// stock aggregate in createSale/getSummary.
+async function voidSaleCore(saleId) {
+  const sale = await prisma.waterSale.findUnique({ where: { id: saleId } });
+  if (!sale) throw Object.assign(new Error("Sale not found"), { status: 404 });
+  if (sale.paymentStatus === "voided") throw Object.assign(new Error("Sale is already voided"), { status: 409 });
+  const updated = await prisma.waterSale.update({ where: { id: saleId }, data: { paymentStatus: "voided" } });
+  await financeSync.reverseRevenue({ module: "Water", reference: sale.receiptNo });
+  return updated;
+}
+exports.voidSaleCore = voidSaleCore;
 
 // ── Orders ────────────────────────────────────────────────────────────────────
 
@@ -253,12 +268,11 @@ exports.updateOrder = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.deleteOrder = async (req, res) => {
-  try {
-    await prisma.waterOrder.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+async function deleteOrderCore(id) {
+  await prisma.waterOrder.delete({ where: { id } });
+  return { id };
+}
+exports.deleteOrderCore = deleteOrderCore;
 
 // ── Distribution ──────────────────────────────────────────────────────────────
 
@@ -307,12 +321,11 @@ exports.updateDistribution = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.deleteDistribution = async (req, res) => {
-  try {
-    await prisma.waterDistribution.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+async function deleteDistributionCore(id) {
+  await prisma.waterDistribution.delete({ where: { id } });
+  return { id };
+}
+exports.deleteDistributionCore = deleteDistributionCore;
 
 // ── Invoices ──────────────────────────────────────────────────────────────────
 
@@ -364,12 +377,11 @@ exports.updateInvoice = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.deleteInvoice = async (req, res) => {
-  try {
-    await prisma.waterInvoice.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+async function deleteInvoiceCore(id) {
+  await prisma.waterInvoice.delete({ where: { id } });
+  return { id };
+}
+exports.deleteInvoiceCore = deleteInvoiceCore;
 
 // ── Summary ───────────────────────────────────────────────────────────────────
 

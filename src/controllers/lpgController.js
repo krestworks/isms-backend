@@ -1,5 +1,6 @@
 const prisma = require("../config/prisma");
 const permissionService = require("../services/permissionService");
+const financeSync = require("../services/financeSyncService");
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -71,12 +72,11 @@ exports.updateCylinder = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.deleteCylinder = async (req, res) => {
-  try {
-    await prisma.lpgCylinder.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+async function deleteCylinderCore(id) {
+  await prisma.lpgCylinder.delete({ where: { id } });
+  return { id };
+}
+exports.deleteCylinderCore = deleteCylinderCore;
 
 // ── Sales ─────────────────────────────────────────────────────────────────────
 
@@ -140,31 +140,43 @@ exports.createSale = async (req, res) => {
       return [sale];
     });
 
+    if (paymentStatus === "paid") {
+      await financeSync.postRevenue({
+        stationId, module: "LPG", category: "LPG Sales",
+        description: `${cylinderSize} cylinder sale — ${data.receiptNo}`, amount: totalAmount,
+        paymentMethod, reference: data.receiptNo,
+      });
+    }
+
     res.status(201).json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.voidSale = async (req, res) => {
-  try {
-    const sale = await prisma.lpgSale.findUnique({ where: { id: req.params.id } });
-    if (!sale) return res.status(404).json({ success: false, message: "Sale not found" });
-    await prisma.$transaction(async (tx) => {
-      await tx.lpgSale.update({ where: { id: req.params.id }, data: { paymentStatus: "voided" } });
-      // Return cylinders to available stock
-      const toRestore = await tx.lpgCylinder.findMany({
-        where: { stationId: sale.stationId, size: sale.cylinderSize, status: "sold" },
-        select: { id: true },
-        take: sale.quantity,
-        orderBy: { updatedAt: "desc" },
-      });
-      await tx.lpgCylinder.updateMany({
-        where: { id: { in: toRestore.map(c => c.id) } },
-        data: { status: "available" },
-      });
+// Core void logic — extracted so it can run as the `execute` step of an
+// approved ApprovalRequest (see approvalRegistrations.js).
+async function voidSaleCore(saleId) {
+  const sale = await prisma.lpgSale.findUnique({ where: { id: saleId } });
+  if (!sale) throw Object.assign(new Error("Sale not found"), { status: 404 });
+  if (sale.paymentStatus === "voided") throw Object.assign(new Error("Sale is already voided"), { status: 409 });
+
+  await prisma.$transaction(async (tx) => {
+    await tx.lpgSale.update({ where: { id: saleId }, data: { paymentStatus: "voided" } });
+    // Return cylinders to available stock
+    const toRestore = await tx.lpgCylinder.findMany({
+      where: { stationId: sale.stationId, size: sale.cylinderSize, status: "sold" },
+      select: { id: true },
+      take: sale.quantity,
+      orderBy: { updatedAt: "desc" },
     });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+    await tx.lpgCylinder.updateMany({
+      where: { id: { in: toRestore.map(c => c.id) } },
+      data: { status: "available" },
+    });
+  });
+  await financeSync.reverseRevenue({ module: "LPG", reference: sale.receiptNo });
+  return prisma.lpgSale.findUnique({ where: { id: saleId } });
+}
+exports.voidSaleCore = voidSaleCore;
 
 // ── Refills ───────────────────────────────────────────────────────────────────
 
@@ -256,12 +268,11 @@ exports.updateSupplier = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.deleteSupplier = async (req, res) => {
-  try {
-    await prisma.lpgSupplier.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+async function deleteSupplierCore(id) {
+  await prisma.lpgSupplier.delete({ where: { id } });
+  return { id };
+}
+exports.deleteSupplierCore = deleteSupplierCore;
 
 // ── Orders ────────────────────────────────────────────────────────────────────
 
@@ -316,12 +327,11 @@ exports.updateOrder = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.deleteOrder = async (req, res) => {
-  try {
-    await prisma.lpgOrder.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+async function deleteOrderCore(id) {
+  await prisma.lpgOrder.delete({ where: { id } });
+  return { id };
+}
+exports.deleteOrderCore = deleteOrderCore;
 
 // ── Invoices ──────────────────────────────────────────────────────────────────
 
@@ -378,12 +388,11 @@ exports.updateInvoice = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.deleteInvoice = async (req, res) => {
-  try {
-    await prisma.lpgInvoice.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+async function deleteInvoiceCore(id) {
+  await prisma.lpgInvoice.delete({ where: { id } });
+  return { id };
+}
+exports.deleteInvoiceCore = deleteInvoiceCore;
 
 // ── Summary ───────────────────────────────────────────────────────────────────
 

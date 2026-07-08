@@ -167,13 +167,18 @@ describe("Biz POS sales", () => {
     expect(Array.isArray(res.body.data)).toBe(true);
   });
 
-  test("Manager can void a sale", async () => {
-    const res = await request(app)
+  test("Manager requests a void; Admin (a different user) approves it", async () => {
+    const reqRes = await request(app)
       .post(`/api/v1/biz/sales/${saleId}/void`)
       .set("Authorization", `Bearer ${managerToken}`)
       .set("x-station-id", stationId);
+    expect(reqRes.status).toBe(202);
 
-    expect(res.status).toBe(200);
+    const approveRes = await request(app)
+      .post(`/api/v1/approvals/${reqRes.body.data.id}/approve`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId);
+    expect(approveRes.status).toBe(200);
   });
 
   test("Attendant cannot void a sale (403)", async () => {

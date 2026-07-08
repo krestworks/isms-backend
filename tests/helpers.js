@@ -35,9 +35,14 @@ async function resetTestDb() {
   const backendDir = path.resolve(__dirname, "..");
   const env = { ...process.env };
 
-  // Step 1 — ensure schema is up-to-date (safe: never drops data)
+  // Step 1 — ensure schema is up-to-date (safe: never drops data).
+  // --skip-generate: the Prisma Client is already generated once per session;
+  // regenerating it here on every single test file's reset needlessly
+  // rewrites the query-engine binary, which collides (EPERM / long stalls on
+  // Windows) with any other Node process — e.g. a running dev server — that
+  // already has that binary loaded.
   try {
-    execSync("npx prisma db push --accept-data-loss", {
+    execSync("npx prisma db push --accept-data-loss --skip-generate", {
       cwd: backendDir,
       stdio: "pipe",
       env,

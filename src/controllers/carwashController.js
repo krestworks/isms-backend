@@ -1,5 +1,6 @@
 const prisma = require("../config/prisma");
 const permissionService = require("../services/permissionService");
+const financeSync = require("../services/financeSyncService");
 
 async function resolveStation(req) {
   const hasSV = await permissionService.hasPermission(req.user.sub, "global", "stations.view");
@@ -49,6 +50,15 @@ exports.createSale = async (req, res) => {
       data: { stationId, receiptNo: receiptNo(), date: toISO(date), vehicleReg, washPackage,
         attendant, paymentMethod, amount: +amount, status }
     });
+
+    if (status === "paid") {
+      await financeSync.postRevenue({
+        stationId, module: "Carwash", category: "Carwash Sales",
+        description: `${washPackage} — ${data.receiptNo}`, amount: +amount,
+        paymentMethod, reference: data.receiptNo,
+      });
+    }
+
     res.status(201).json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
@@ -65,12 +75,19 @@ exports.updateSale = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.deleteSale = async (req, res) => {
-  try {
-    await prisma.carwashSale.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+// Core void logic — extracted so it can run as the `execute` step of an
+// approved ApprovalRequest (see approvalRegistrations.js). Previously this
+// hard-deleted the sale row with no trace at all; now it soft-voids like
+// every other module's sales (Fuel/LPG/Water/Business), keeping the record.
+async function voidSaleCore(saleId) {
+  const sale = await prisma.carwashSale.findUnique({ where: { id: saleId } });
+  if (!sale) throw Object.assign(new Error("Sale not found"), { status: 404 });
+  if (sale.status === "void") throw Object.assign(new Error("Sale is already voided"), { status: 409 });
+  const updated = await prisma.carwashSale.update({ where: { id: saleId }, data: { status: "void" } });
+  await financeSync.reverseRevenue({ module: "Carwash", reference: sale.receiptNo });
+  return updated;
+}
+exports.voidSaleCore = voidSaleCore;
 
 // ── Bookings ──────────────────────────────────────────────────────────────────
 

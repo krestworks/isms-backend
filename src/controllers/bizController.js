@@ -2,6 +2,8 @@
 const prisma = require("../config/prisma");
 const pesapal = require("../services/pesapalService");
 const { resolveStation, canAccessStation, stationScopeWhere } = require("../middleware/station");
+const inventorySync = require("../services/inventorySyncService");
+const financeSync = require("../services/financeSyncService");
 
 const today = () => new Date().toISOString().split("T")[0];
 const saleRef  = () => "BS-"  + Date.now().toString(36).toUpperCase();
@@ -10,6 +12,23 @@ const kitRef   = () => "KO-"  + Date.now().toString(36).toUpperCase();
 
 const ok  = (res, data, status = 200) => res.status(status).json({ success: true,  data });
 const err = (res, msg, status = 500) => res.status(status).json({ success: false, error: msg });
+
+async function stationIdForBusiness(businessId) {
+  const business = await prisma.bizBusiness.findUnique({ where: { id: businessId }, select: { stationId: true } });
+  return business?.stationId;
+}
+
+function syncProductToInventory(product) {
+  return stationIdForBusiness(product.businessId).then(stationId => {
+    if (!stationId) return;
+    return inventorySync.syncFromSource({
+      sourceModule: "business", sourceId: product.id, stationId,
+      name: product.name, category: product.categoryName || "general", unit: product.unit,
+      currentQty: product.stockQty, reorderLevel: product.reorderLevel,
+      costPrice: product.costPrice, sellingPrice: product.price, status: product.status,
+    });
+  });
+}
 
 // ── Businesses ────────────────────────────────────────────────────────────────
 
@@ -119,6 +138,7 @@ async function createProduct(req, res) {
         status: status ?? "active",
       },
     });
+    await syncProductToInventory(p);
     ok(res, p, 201);
   } catch (e) { err(res, e.message); }
 }
@@ -127,15 +147,15 @@ async function updateProduct(req, res) {
   try {
     const { createdAt, updatedAt, id, ...data } = req.body;
     const p = await prisma.bizProduct.update({ where: { id: req.params.id }, data });
+    await syncProductToInventory(p);
     ok(res, p);
   } catch (e) { err(res, e.message); }
 }
 
-async function deleteProduct(req, res) {
-  try {
-    await prisma.bizProduct.delete({ where: { id: req.params.id } });
-    ok(res, { id: req.params.id });
-  } catch (e) { err(res, e.message); }
+async function deleteProductCore(id) {
+  await prisma.bizProduct.delete({ where: { id } });
+  await inventorySync.deleteSource("business", id);
+  return { id };
 }
 
 async function adjustStock(req, res) {
@@ -160,6 +180,7 @@ async function adjustStock(req, res) {
         },
       }),
     ]);
+    await syncProductToInventory(updated);
     ok(res, updated);
   } catch (e) { err(res, e.message); }
 }
@@ -190,7 +211,7 @@ async function bulkUpdateStock(req, res) {
         else if (["purchase_in","return"].includes(type))    after = before + qty;
         else if (["sale_out","wastage"].includes(type))      after = before - qty;
 
-        await prisma.$transaction([
+        const [updatedProduct] = await prisma.$transaction([
           prisma.bizProduct.update({ where: { id: match.id }, data: { stockQty: after } }),
           prisma.bizStockMovement.create({
             data: {
@@ -200,6 +221,7 @@ async function bulkUpdateStock(req, res) {
             },
           }),
         ]);
+        await syncProductToInventory(updatedProduct);
         results.updated++;
       } catch { results.errors++; }
     }
@@ -306,11 +328,9 @@ async function receivePurchaseOrder(req, res) {
   } catch (e) { err(res, e.message); }
 }
 
-async function deletePurchaseOrder(req, res) {
-  try {
-    await prisma.bizPurchaseOrder.delete({ where: { id: req.params.id } });
-    ok(res, { id: req.params.id });
-  } catch (e) { err(res, e.message); }
+async function deletePurchaseOrderCore(id) {
+  await prisma.bizPurchaseOrder.delete({ where: { id } });
+  return { id };
 }
 
 // ── Sales (POS) ───────────────────────────────────────────────────────────────
@@ -396,6 +416,20 @@ async function createSale(req, res) {
       return sale;
     }, { timeout: 10_000 });
 
+    const stationId = await stationIdForBusiness(businessId);
+    if (stationId) {
+      await financeSync.postRevenue({
+        stationId, module: "Business", category: `${business?.type || "Business"} Sales`,
+        description: `Sale ${result.saleRef}`, amount: result.totalAmount,
+        paymentMethod, reference: result.saleRef,
+      });
+    }
+    for (const item of items) {
+      if (!item.productId) continue;
+      const product = await prisma.bizProduct.findUnique({ where: { id: item.productId } });
+      if (product) await syncProductToInventory(product);
+    }
+
     ok(res, { ...result, items: safeJson(result.items, []) }, 201);
   } catch (e) {
     if (e.code === "P2034") return err(res, "Transaction conflict — please try again", 409);
@@ -403,35 +437,44 @@ async function createSale(req, res) {
   }
 }
 
-async function voidSale(req, res) {
-  try {
-    const sale = await prisma.bizSale.findUnique({ where: { id: req.params.id } });
-    if (!sale) return err(res, "Sale not found", 404);
+// Core void logic — extracted so it can run as the `execute` step of an
+// approved ApprovalRequest (see approvalRegistrations.js).
+async function voidSaleCore(saleId) {
+  const sale = await prisma.bizSale.findUnique({ where: { id: saleId } });
+  if (!sale) throw Object.assign(new Error("Sale not found"), { status: 404 });
+  if (sale.status === "void") throw Object.assign(new Error("Sale is already voided"), { status: 409 });
 
-    const items = safeJson(sale.items, []);
-    const ops = [
-      prisma.bizSale.update({ where: { id: sale.id }, data: { status: "void" } }),
-    ];
-    for (const item of items) {
-      if (!item.productId) continue;
-      const product = await prisma.bizProduct.findUnique({ where: { id: item.productId } });
-      if (!product) continue;
-      const before = product.stockQty;
-      const after  = before + item.qty;
-      ops.push(
-        prisma.bizProduct.update({ where: { id: item.productId }, data: { stockQty: after } }),
-        prisma.bizStockMovement.create({
-          data: {
-            businessId: sale.businessId, productId: item.productId, productName: item.name ?? product.name,
-            type: "return", qty: item.qty, before, after,
-            reference: sale.saleRef, notes: "Sale voided", date: today(),
-          },
-        }),
-      );
-    }
-    await prisma.$transaction(ops);
-    ok(res, { id: sale.id, status: "void" });
-  } catch (e) { err(res, e.message); }
+  const items = safeJson(sale.items, []);
+  const ops = [
+    prisma.bizSale.update({ where: { id: sale.id }, data: { status: "void" } }),
+  ];
+  for (const item of items) {
+    if (!item.productId) continue;
+    const product = await prisma.bizProduct.findUnique({ where: { id: item.productId } });
+    if (!product) continue;
+    const before = product.stockQty;
+    const after  = before + item.qty;
+    ops.push(
+      prisma.bizProduct.update({ where: { id: item.productId }, data: { stockQty: after } }),
+      prisma.bizStockMovement.create({
+        data: {
+          businessId: sale.businessId, productId: item.productId, productName: item.name ?? product.name,
+          type: "return", qty: item.qty, before, after,
+          reference: sale.saleRef, notes: "Sale voided", date: today(),
+        },
+      }),
+    );
+  }
+  await prisma.$transaction(ops);
+
+  for (const item of items) {
+    if (!item.productId) continue;
+    const product = await prisma.bizProduct.findUnique({ where: { id: item.productId } });
+    if (product) await syncProductToInventory(product);
+  }
+  await financeSync.reverseRevenue({ module: "Business", reference: sale.saleRef });
+
+  return { id: sale.id, status: "void" };
 }
 
 // ── Stock Movements ───────────────────────────────────────────────────────────
@@ -473,6 +516,13 @@ async function listExpenses(req, res) {
 async function createExpense(req, res) {
   try {
     const e2 = await prisma.bizExpense.create({ data: { ...req.body, date: req.body.date || today() } });
+    const stationId = await stationIdForBusiness(e2.businessId);
+    if (stationId) {
+      await financeSync.postExpense({
+        stationId, module: "Business", category: e2.category, vendor: null,
+        description: e2.description, amount: e2.amount, paymentMethod: e2.paymentMethod,
+      });
+    }
     ok(res, e2, 201);
   } catch (e) { err(res, e.message); }
 }
@@ -484,11 +534,9 @@ async function updateExpense(req, res) {
   } catch (e) { err(res, e.message); }
 }
 
-async function deleteExpense(req, res) {
-  try {
-    await prisma.bizExpense.delete({ where: { id: req.params.id } });
-    ok(res, { id: req.params.id });
-  } catch (e) { err(res, e.message); }
+async function deleteExpenseCore(id) {
+  await prisma.bizExpense.delete({ where: { id } });
+  return { id };
 }
 
 // ── Tables (restaurant) ───────────────────────────────────────────────────────
@@ -850,6 +898,20 @@ async function handleIPN(req, res) {
           data: { status: "paid", amountPaid: statusRes.amount || sale.totalAmount, pesapalStatus: "Completed" },
         });
       }, { timeout: 10_000 });
+
+      const stationId = await stationIdForBusiness(sale.businessId);
+      if (stationId) {
+        await financeSync.postRevenue({
+          stationId, module: "Business", category: "Business Sales",
+          description: `Sale ${sale.saleRef} (Pesapal)`, amount: statusRes.amount || sale.totalAmount,
+          paymentMethod: "M-Pesa", reference: sale.saleRef,
+        });
+      }
+      for (const item of items) {
+        if (!item.productId) continue;
+        const product = await prisma.bizProduct.findUnique({ where: { id: item.productId } });
+        if (product) await syncProductToInventory(product);
+      }
     } else {
       await prisma.bizSale.update({
         where: { id: sale.id },
@@ -864,14 +926,14 @@ async function handleIPN(req, res) {
 module.exports = {
   listBusinesses, getBusiness, createBusiness, updateBusiness, deleteBusiness,
   listCategories, createCategory, updateCategory, deleteCategory,
-  listProducts, createProduct, updateProduct, deleteProduct, adjustStock, bulkUpdateStock,
+  listProducts, createProduct, updateProduct, deleteProductCore, adjustStock, bulkUpdateStock,
   getProductByBarcode,
   listSuppliers, createSupplier, updateSupplier, deleteSupplier,
-  listPurchaseOrders, createPurchaseOrder, updatePurchaseOrder, receivePurchaseOrder, deletePurchaseOrder,
-  listSales, createSale, voidSale,
+  listPurchaseOrders, createPurchaseOrder, updatePurchaseOrder, receivePurchaseOrder, deletePurchaseOrderCore,
+  listSales, createSale, voidSaleCore,
   initiatePayment, checkPaymentStatus, cancelPayment, handleIPN,
   listStockMovements,
-  listExpenses, createExpense, updateExpense, deleteExpense,
+  listExpenses, createExpense, updateExpense, deleteExpenseCore,
   listTables, createTable, updateTable, deleteTable,
   listKitchenOrders, createKitchenOrder, updateKitchenOrder, deleteKitchenOrder,
   getSummary,

@@ -153,14 +153,22 @@ describe("Fuel sales", () => {
     expect(Array.isArray(res.body.data)).toBe(true);
   });
 
-  test("Manager can void a sale (has fuel.sales.void)", async () => {
+  test("Manager requests a void — creates a pending approval, does not execute immediately", async () => {
     const res = await request(app)
       .delete(`/api/v1/fuel/sales/${saleId}`)
       .set("Authorization", `Bearer ${managerToken}`)
       .set("x-station-id", stationId);
 
-    // Expect 200 or 204
-    expect([200, 204]).toContain(res.status);
+    expect(res.status).toBe(202);
+    expect(res.body.data.status).toBe("pending");
+
+    // A different user (Admin) must approve before it takes effect (see approvals.test.js
+    // for the full two-person-approval workflow — this just confirms fuel routes through it).
+    const approveRes = await request(app)
+      .post(`/api/v1/approvals/${res.body.data.id}/approve`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId);
+    expect(approveRes.status).toBe(200);
   });
 
   test("Attendant cannot void a sale (403)", async () => {

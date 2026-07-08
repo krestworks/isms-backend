@@ -133,6 +133,31 @@ async function createEmployee(req, res, next) {
       return res.status(422).json({ success: false, message: `gender must be one of: ${GENDERS.join(", ")}` });
     }
 
+    // Mandatory contact/identity details — an employee can never be onboarded
+    // without a name, phone, and email. When linking a pre-existing user
+    // (userId provided) these are validated against that user's own profile
+    // further down, once it's fetched.
+    if (!userId) {
+      if (!name || !name.trim())   return res.status(422).json({ success: false, message: "Full name is required to onboard an employee" });
+      if (!email || !email.trim()) return res.status(422).json({ success: false, message: "Email is required to onboard an employee (used to create their login account)" });
+      if (!phone || !phone.trim()) return res.status(422).json({ success: false, message: "Phone number is required to onboard an employee" });
+    }
+
+    // Mandatory payment details — an employee can never be onboarded without
+    // a way to pay them.
+    if (!paymentMethod) {
+      return res.status(422).json({ success: false, message: "Payment method is required to onboard an employee" });
+    }
+    if (basicSalary == null || basicSalary === "" || parseFloat(basicSalary) <= 0) {
+      return res.status(422).json({ success: false, message: "Basic salary is required and must be greater than 0" });
+    }
+    if (paymentMethod === "Bank" && !bankDetails?.accountNo) {
+      return res.status(422).json({ success: false, message: "Bank account number is required for the Bank payment method" });
+    }
+    if (paymentMethod === "MobileMoney" && !bankDetails?.accountNo) {
+      return res.status(422).json({ success: false, message: "Mobile money number is required for the Mobile Money payment method" });
+    }
+
     const station = await prisma.station.findUnique({ where: { id: stationId } });
     if (!station) return res.status(404).json({ success: false, message: "Station not found" });
 
@@ -155,6 +180,12 @@ async function createEmployee(req, res, next) {
       // Mode A: Link to an existing system user
       const existingUser = await prisma.user.findUnique({ where: { id: resolvedUserId } });
       if (!existingUser) return res.status(404).json({ success: false, message: "User not found" });
+      if (!existingUser.name || !existingUser.email || !existingUser.phone) {
+        return res.status(422).json({
+          success: false,
+          message: "The selected user is missing a name, email, or phone number. Update their profile before onboarding them as an employee.",
+        });
+      }
       const alreadyEmployee = await prisma.employee.findUnique({ where: { userId: resolvedUserId } });
       if (alreadyEmployee) return res.status(409).json({ success: false, message: "This user is already linked to an employee record" });
       await prisma.user.update({
@@ -446,20 +477,20 @@ async function reactivateEmployee(req, res, next) {
 
 // ── DELETE /hr/employees/:id ──────────────────────────────────────────────────
 
-async function deleteEmployee(req, res, next) {
-  try {
-    const { id } = req.params;
-    const emp = await prisma.employee.findUnique({ where: { id } });
-    if (!emp) return res.status(404).json({ success: false, message: "Employee not found" });
-    if (emp.status !== "Terminated") {
-      return res.status(409).json({ success: false, message: "Only terminated employees can be deleted. Terminate first." });
-    }
-    if (!await canAccessStation(req, emp.stationId)) {
-      return res.status(403).json({ success: false, message: "Access denied" });
-    }
-    await prisma.employee.delete({ where: { id } });
-    res.json({ success: true, data: { id }, message: "Employee record permanently deleted" });
-  } catch (err) { next(err); }
+// Core delete — extracted so it can run as the `execute` step of an approved
+// ApprovalRequest (see approvalRegistrations.js). The station-access check
+// that used to live here is now covered twice over by the approval engine:
+// once when the request permission is checked (scoped to the requester's
+// x-station-id), and again when the approver's permission is checked against
+// the same stored stationId at approval time.
+async function deleteEmployeeCore(id) {
+  const emp = await prisma.employee.findUnique({ where: { id } });
+  if (!emp) throw Object.assign(new Error("Employee not found"), { status: 404 });
+  if (emp.status !== "Terminated") {
+    throw Object.assign(new Error("Only terminated employees can be deleted. Terminate first."), { status: 409 });
+  }
+  await prisma.employee.delete({ where: { id } });
+  return { id };
 }
 
 // ── GET /hr/disciplinary (station-level) ──────────────────────────────────────
@@ -594,7 +625,7 @@ module.exports = {
   updateEmployee,
   terminateEmployee,
   reactivateEmployee,
-  deleteEmployee,
+  deleteEmployeeCore,
   listNeedsInvite,
   listAllDisciplinaryRecords,
   listDisciplinaryRecords,

@@ -59,11 +59,9 @@ async function updateVatRate(req, res) {
   } catch (e) { err(res, e.message); }
 }
 
-async function deleteVatRate(req, res) {
-  try {
-    await prisma.vatRate.delete({ where: { id: req.params.id } });
-    ok(res, { id: req.params.id });
-  } catch (e) { err(res, e.message); }
+async function deleteVatRateCore(id) {
+  await prisma.vatRate.delete({ where: { id } });
+  return { id };
 }
 
-module.exports = { getConfig, setConfig, listVatRates, createVatRate, updateVatRate, deleteVatRate };
+module.exports = { getConfig, setConfig, listVatRates, createVatRate, updateVatRate, deleteVatRateCore };

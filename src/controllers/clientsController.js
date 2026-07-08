@@ -49,11 +49,9 @@ async function updateClient(req, res) {
   } catch (e) { err(res, e.message); }
 }
 
-async function deleteClient(req, res) {
-  try {
-    await prisma.client.delete({ where: { id: req.params.id } });
-    ok(res, { id: req.params.id });
-  } catch (e) { err(res, e.message); }
+async function deleteClientCore(id) {
+  await prisma.client.delete({ where: { id } });
+  return { id };
 }
 
 // ── Coupons ───────────────────────────────────────────────────────────────────
@@ -136,12 +134,19 @@ async function createOrder(req, res) {
     const o = await prisma.clientOrder.create({
       data: { stationId, clientId: clientId || null, clientName, orderRef, module, description, amount: parseFloat(amount), paymentMethod, status, orderDate: orderDate || new Date().toISOString().split("T")[0], notes: notes || null },
     });
+    if (o.clientId && o.status === "completed") {
+      await prisma.client.update({
+        where: { id: o.clientId },
+        data: { totalSpent: { increment: o.amount }, visits: { increment: 1 } },
+      }).catch(() => {}); // client may not exist / may belong to another station — don't block order creation
+    }
     ok(res, o, 201);
   } catch (e) { err(res, e.message); }
 }
 
 async function updateOrder(req, res) {
   try {
+    const existing = await prisma.clientOrder.findUnique({ where: { id: req.params.id } });
     const { clientName, module, description, amount, paymentMethod, status, orderDate, notes } = req.body;
     const data = {};
     if (clientName    !== undefined) data.clientName    = clientName;
@@ -153,15 +158,22 @@ async function updateOrder(req, res) {
     if (orderDate     !== undefined) data.orderDate     = orderDate;
     if (notes         !== undefined) data.notes         = notes;
     const o = await prisma.clientOrder.update({ where: { id: req.params.id }, data });
+
+    // Only increment once, on the transition into "completed" — guards against
+    // double-counting if a completed order is edited again later.
+    if (o.clientId && existing?.status !== "completed" && o.status === "completed") {
+      await prisma.client.update({
+        where: { id: o.clientId },
+        data: { totalSpent: { increment: o.amount }, visits: { increment: 1 } },
+      }).catch(() => {});
+    }
     ok(res, o);
   } catch (e) { err(res, e.message); }
 }
 
-async function deleteOrder(req, res) {
-  try {
-    await prisma.clientOrder.delete({ where: { id: req.params.id } });
-    ok(res, { id: req.params.id });
-  } catch (e) { err(res, e.message); }
+async function deleteOrderCore(id) {
+  await prisma.clientOrder.delete({ where: { id } });
+  return { id };
 }
 
-module.exports = { listClients, createClient, updateClient, deleteClient, listCoupons, createCoupon, updateCoupon, deleteCoupon, listOrders, createOrder, updateOrder, deleteOrder };
+module.exports = { listClients, createClient, updateClient, deleteClientCore, listCoupons, createCoupon, updateCoupon, deleteCoupon, listOrders, createOrder, updateOrder, deleteOrderCore };

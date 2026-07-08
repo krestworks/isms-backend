@@ -203,29 +203,29 @@ async function restoreStation(req, res, next) {
 
 // ── DELETE /stations/:id/purge  (permanent, only after 5-day grace) ───────────
 
-async function purgeStation(req, res, next) {
-  try {
-    const station = await prisma.station.findUnique({ where: { id: req.params.id } });
-    if (!station) return res.status(404).json({ success: false, message: "Station not found" });
-    if (!station.deletedAt) {
-      return res.status(422).json({ success: false, message: "Station must be soft-deleted before purging" });
-    }
-
-    const fiveDaysAgo = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000);
-    if (station.deletedAt > fiveDaysAgo) {
-      const msLeft  = station.deletedAt.getTime() + 5 * 24 * 60 * 60 * 1000 - Date.now();
-      const daysLeft = Math.ceil(msLeft / (24 * 60 * 60 * 1000));
-      return res.status(422).json({
-        success: false,
-        message: `Station cannot be permanently deleted yet. ${daysLeft} day(s) remaining in the grace period.`,
-      });
-    }
-
-    await prisma.station.delete({ where: { id: req.params.id } });
-    res.json({ success: true, message: "Station permanently deleted" });
-  } catch (err) {
-    next(err);
+// Core purge — extracted so it can run as the `execute` step of an approved
+// ApprovalRequest (see approvalRegistrations.js). The 5-day soft-delete
+// grace period is preserved — approving a purge request too early still
+// fails with the same message.
+async function purgeStationCore(id) {
+  const station = await prisma.station.findUnique({ where: { id } });
+  if (!station) throw Object.assign(new Error("Station not found"), { status: 404 });
+  if (!station.deletedAt) {
+    throw Object.assign(new Error("Station must be soft-deleted before purging"), { status: 422 });
   }
+
+  const fiveDaysAgo = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000);
+  if (station.deletedAt > fiveDaysAgo) {
+    const msLeft  = station.deletedAt.getTime() + 5 * 24 * 60 * 60 * 1000 - Date.now();
+    const daysLeft = Math.ceil(msLeft / (24 * 60 * 60 * 1000));
+    throw Object.assign(
+      new Error(`Station cannot be permanently deleted yet. ${daysLeft} day(s) remaining in the grace period.`),
+      { status: 422 },
+    );
+  }
+
+  await prisma.station.delete({ where: { id } });
+  return { id };
 }
 
 // ── GET /stations/:id/modules ─────────────────────────────────────────────────
@@ -288,6 +288,6 @@ async function updateStationModule(req, res, next) {
 
 module.exports = {
   listStations, createStation, getStation, updateStation,
-  deleteStation, restoreStation, purgeStation,
+  deleteStation, restoreStation, purgeStationCore,
   getStationModules, updateStationModule,
 };

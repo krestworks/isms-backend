@@ -17,6 +17,9 @@ const financeRoutes     = require("./finance");
 const settingsRoutes    = require("./settings");
 const reportsRoutes     = require("./reports");
 const inventoryRoutes   = require("./inventory");
+const approvalsRoutes   = require("./approvals");
+const auditRoutes       = require("./audit");
+require("../services/approvalRegistrations"); // side-effect: registers all Tier-1 approval actions
 
 const router = Router();
 
@@ -37,6 +40,8 @@ router.use("/finance",     financeRoutes);
 router.use("/settings",    settingsRoutes);
 router.use("/reports",     reportsRoutes);
 router.use("/inventory",   inventoryRoutes);
+router.use("/approvals",   approvalsRoutes);
+router.use("/audit",       auditRoutes);
 
 // Health check
 router.get("/health", (_req, res) => {

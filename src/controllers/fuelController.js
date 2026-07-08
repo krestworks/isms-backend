@@ -1,10 +1,27 @@
 "use strict";
 const prisma = require("../config/prisma");
 const { resolveStation, stationScopeWhere } = require("../middleware/station");
+const inventorySync = require("../services/inventorySyncService");
+const financeSync = require("../services/financeSyncService");
 
 const FUEL_TYPES    = ["Super", "Diesel", "Kerosene", "V-Power", "Jet A-1", "Heavy Fuel Oil"];
 const TANK_STATUSES = ["operational", "low", "critical", "maintenance"];
 const PAY_METHODS   = ["Cash", "M-Pesa", "Card", "Invoice", "Cheque"];
+
+// Fuel tanks link to the central inventory 1:1 (tank <-> item, litres <-> qty).
+// Pricing is best-effort from FuelProduct (keyed by stationId+fuelType) — a
+// tank has no pricing of its own, so this just enriches the mirrored item.
+async function syncTankToInventory(tank) {
+  const product = await prisma.fuelProduct.findUnique({
+    where: { stationId_fuelType: { stationId: tank.stationId, fuelType: tank.fuelType } },
+  }).catch(() => null);
+  return inventorySync.syncFromSource({
+    sourceModule: "fuel", sourceId: tank.id, stationId: tank.stationId,
+    name: tank.name, category: "fuel", unit: "litres",
+    currentQty: tank.currentLevel, reorderLevel: product?.reorderLevel ?? Math.round(tank.capacity * 0.15),
+    costPrice: product?.buyingPrice ?? 0, sellingPrice: product?.sellingPrice ?? 0, status: tank.status,
+  });
+}
 
 function toISODay(dateStr) {
   // "2026-05-23" → "2026-05-23T00:00:00.000Z"
@@ -41,6 +58,7 @@ async function createTank(req, res, next) {
     const tank = await prisma.fuelTank.create({
       data: { stationId, name: name.trim(), fuelType, capacity: +capacity, currentLevel: +currentLevel, status },
     });
+    await syncTankToInventory(tank);
     res.status(201).json({ success: true, message: "Tank created", data: tank });
   } catch (err) { next(err); }
 }
@@ -74,21 +92,23 @@ async function updateTank(req, res, next) {
         status:         status         || undefined,
       },
     });
+    await syncTankToInventory(updated);
     res.json({ success: true, message: "Tank updated", data: updated });
   } catch (err) { next(err); }
 }
 
-async function deleteTank(req, res, next) {
-  try {
-    const tank = await prisma.fuelTank.findUnique({ where: { id: req.params.id } });
-    if (!tank) return res.status(404).json({ success: false, message: "Tank not found" });
+// Core delete — extracted so it can run as the `execute` step of an approved
+// ApprovalRequest (see approvalRegistrations.js).
+async function deleteTankCore(id) {
+  const tank = await prisma.fuelTank.findUnique({ where: { id } });
+  if (!tank) throw Object.assign(new Error("Tank not found"), { status: 404 });
 
-    const hasSales = await prisma.fuelSale.count({ where: { tankId: req.params.id } });
-    if (hasSales > 0) return res.status(409).json({ success: false, message: "Cannot delete a tank with recorded sales" });
+  const hasSales = await prisma.fuelSale.count({ where: { tankId: id } });
+  if (hasSales > 0) throw Object.assign(new Error("Cannot delete a tank with recorded sales"), { status: 409 });
 
-    await prisma.fuelTank.delete({ where: { id: req.params.id } });
-    res.json({ success: true, message: "Tank deleted" });
-  } catch (err) { next(err); }
+  await prisma.fuelTank.delete({ where: { id } });
+  await inventorySync.deleteSource("fuel", id);
+  return { id };
 }
 
 async function recordDip(req, res, next) {
@@ -107,6 +127,7 @@ async function recordDip(req, res, next) {
       where: { id: req.params.id },
       data: { lastDipReading: +reading, currentLevel: +reading, status: newStatus },
     });
+    await syncTankToInventory(updated);
     res.json({ success: true, message: "Dip reading recorded", data: updated });
   } catch (err) { next(err); }
 }
@@ -152,8 +173,8 @@ async function createSale(req, res, next) {
     if (tankId) {
       const tank = await prisma.fuelTank.findUnique({ where: { id: tankId } });
       if (!tank) return res.status(404).json({ success: false, message: "Tank not found" });
-      if (tank.status !== "active") {
-        return res.status(422).json({ success: false, message: `Tank "${tank.name}" is not active` });
+      if (tank.status === "maintenance") {
+        return res.status(422).json({ success: false, message: `Tank "${tank.name}" is under maintenance` });
       }
       if (tank.currentLevel < +litres) {
         return res.status(422).json({
@@ -189,9 +210,18 @@ async function createSale(req, res, next) {
 
     // Deduct from tank level
     if (tankId) {
-      await prisma.fuelTank.update({
+      const updatedTank = await prisma.fuelTank.update({
         where: { id: tankId },
         data: { currentLevel: { decrement: +litres } },
+      });
+      await syncTankToInventory(updatedTank);
+    }
+
+    if (paymentStatus === "paid") {
+      await financeSync.postRevenue({
+        stationId, module: "Fuel", category: "Fuel Sales",
+        description: `${fuelType} sale — ${sale.receiptNo}`, amount: netAmount,
+        paymentMethod, reference: sale.receiptNo,
       });
     }
 
@@ -226,22 +256,24 @@ async function updateSale(req, res, next) {
   } catch (err) { next(err); }
 }
 
-async function voidSale(req, res, next) {
-  try {
-    const sale = await prisma.fuelSale.findUnique({ where: { id: req.params.id } });
-    if (!sale) return res.status(404).json({ success: false, message: "Sale not found" });
+// Core void logic — extracted so it can run either directly (legacy callers,
+// none remain) or as the `execute` step of an approved ApprovalRequest
+// (see approvalRegistrations.js). Soft-voids the sale (kept for the audit
+// trail, matching LPG/Water/Business) and restores tank stock — it no
+// longer hard-deletes the sale row.
+async function voidSaleCore(saleId) {
+  const sale = await prisma.fuelSale.findUnique({ where: { id: saleId } });
+  if (!sale) throw Object.assign(new Error("Sale not found"), { status: 404 });
+  if (sale.paymentStatus === "voided") throw Object.assign(new Error("Sale is already voided"), { status: 409 });
 
-    // Restore tank level
-    if (sale.tankId) {
-      await prisma.fuelTank.update({
-        where: { id: sale.tankId },
-        data: { currentLevel: { increment: sale.litres } },
-      });
-    }
-
-    await prisma.fuelSale.delete({ where: { id: req.params.id } });
-    res.json({ success: true, message: "Sale voided" });
-  } catch (err) { next(err); }
+  const ops = [prisma.fuelSale.update({ where: { id: saleId }, data: { paymentStatus: "voided" } })];
+  if (sale.tankId) {
+    ops.push(prisma.fuelTank.update({ where: { id: sale.tankId }, data: { currentLevel: { increment: sale.litres } } }));
+  }
+  const [updated, updatedTank] = await prisma.$transaction(ops);
+  if (updatedTank) await syncTankToInventory(updatedTank);
+  await financeSync.reverseRevenue({ module: "Fuel", reference: sale.receiptNo });
+  return updated;
 }
 
 // ── DELIVERIES ────────────────────────────────────────────────────────────────
@@ -413,13 +445,11 @@ async function upsertProduct(req, res, next) {
   } catch (err) { next(err); }
 }
 
-async function deleteProduct(req, res, next) {
-  try {
-    const product = await prisma.fuelProduct.findUnique({ where: { id: req.params.id } });
-    if (!product) return res.status(404).json({ success: false, message: "Product not found" });
-    await prisma.fuelProduct.delete({ where: { id: req.params.id } });
-    res.json({ success: true, message: "Product deleted" });
-  } catch (err) { next(err); }
+async function deleteProductCore(id) {
+  const product = await prisma.fuelProduct.findUnique({ where: { id } });
+  if (!product) throw Object.assign(new Error("Product not found"), { status: 404 });
+  await prisma.fuelProduct.delete({ where: { id } });
+  return { id };
 }
 
 // ── PUMPS ─────────────────────────────────────────────────────────────────────
@@ -468,13 +498,11 @@ async function updatePump(req, res, next) {
   } catch (err) { next(err); }
 }
 
-async function deletePump(req, res, next) {
-  try {
-    const pump = await prisma.fuelPump.findUnique({ where: { id: req.params.id } });
-    if (!pump) return res.status(404).json({ success: false, message: "Pump not found" });
-    await prisma.fuelPump.delete({ where: { id: req.params.id } });
-    res.json({ success: true, message: "Pump deleted" });
-  } catch (err) { next(err); }
+async function deletePumpCore(id) {
+  const pump = await prisma.fuelPump.findUnique({ where: { id } });
+  if (!pump) throw Object.assign(new Error("Pump not found"), { status: 404 });
+  await prisma.fuelPump.delete({ where: { id } });
+  return { id };
 }
 
 // ── MONTHLY REVENUE SUMMARY (dashboard chart) ─────────────────────────────────
@@ -549,11 +577,11 @@ async function getSummary(req, res, next) {
 }
 
 module.exports = {
-  listTanks, createTank, updateTank, deleteTank, recordDip,
-  listSales, createSale, updateSale, voidSale,
+  listTanks, createTank, updateTank, deleteTankCore, recordDip,
+  listSales, createSale, updateSale, voidSaleCore,
   listDeliveries, createDelivery,
   listReconciliations, createReconciliation, approveReconciliation,
-  listProducts, upsertProduct, deleteProduct,
-  listPumps, createPump, updatePump, deletePump,
+  listProducts, upsertProduct, deleteProductCore,
+  listPumps, createPump, updatePump, deletePumpCore,
   getSummary, getMonthlySummary,
 };

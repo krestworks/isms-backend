@@ -1,5 +1,6 @@
 const prisma = require("../config/prisma");
 const permissionService = require("../services/permissionService");
+const inventorySync = require("../services/inventorySyncService");
 
 async function resolveStation(req) {
   const hasSV = await permissionService.hasPermission(req.user.sub, "global", "stations.view");
@@ -72,12 +73,11 @@ exports.updateServiceRecord = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.deleteServiceRecord = async (req, res) => {
-  try {
-    await prisma.autoServiceRecord.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+async function deleteServiceRecordCore(id) {
+  await prisma.autoServiceRecord.delete({ where: { id } });
+  return { id };
+}
+exports.deleteServiceRecordCore = deleteServiceRecordCore;
 
 // ── Billing ───────────────────────────────────────────────────────────────────
 
@@ -118,32 +118,32 @@ exports.createBill = async (req, res) => {
 
 exports.updateBill = async (req, res) => {
   try {
+    const existing = await prisma.autoBill.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Bill not found" });
     const { date, serviceRef, customerName, vehicleReg, labourCharges, partsCost, discount,
       paymentMethod, paymentStatus, paidAmount } = req.body;
-    const lc = labourCharges != null ? +labourCharges : undefined;
-    const pc = partsCost != null ? +partsCost : undefined;
-    const dc = discount != null ? +discount : undefined;
-    const pa = paidAmount != null ? +paidAmount : undefined;
-    const total = (lc != null && pc != null && dc != null) ? lc + pc - dc : undefined;
+    // Merge with existing values so a partial update (e.g. just paidAmount) still
+    // recomputes totalAmount/balance correctly instead of leaving them stale.
+    const lc = labourCharges != null ? +labourCharges : existing.labourCharges;
+    const pc = partsCost != null ? +partsCost : existing.partsCost;
+    const dc = discount != null ? +discount : existing.discount;
+    const pa = paidAmount != null ? +paidAmount : existing.paidAmount;
+    const total = lc + pc - dc;
     const data = await prisma.autoBill.update({
       where: { id: req.params.id },
       data: { ...(date && { date: toISO(date) }), serviceRef, customerName, vehicleReg,
-        ...(lc != null && { labourCharges: lc }), ...(pc != null && { partsCost: pc }),
-        ...(dc != null && { discount: dc }), ...(total != null && { totalAmount: total }),
-        paymentMethod, paymentStatus,
-        ...(pa != null && { paidAmount: pa }),
-        ...(total != null && pa != null && { balance: total - pa }) }
+        labourCharges: lc, partsCost: pc, discount: dc, totalAmount: total,
+        paymentMethod, paymentStatus, paidAmount: pa, balance: total - pa }
     });
     res.json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.deleteBill = async (req, res) => {
-  try {
-    await prisma.autoBill.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+async function deleteBillCore(id) {
+  await prisma.autoBill.delete({ where: { id } });
+  return { id };
+}
+exports.deleteBillCore = deleteBillCore;
 
 // ── Invoices ──────────────────────────────────────────────────────────────────
 
@@ -193,12 +193,11 @@ exports.updateInvoice = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
-exports.deleteInvoice = async (req, res) => {
-  try {
-    await prisma.autoInvoice.delete({ where: { id: req.params.id } });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
-};
+async function deleteInvoiceCore(id) {
+  await prisma.autoInvoice.delete({ where: { id } });
+  return { id };
+}
+exports.deleteInvoiceCore = deleteInvoiceCore;
 
 // ── Parts ─────────────────────────────────────────────────────────────────────
 
@@ -226,6 +225,12 @@ exports.createPart = async (req, res) => {
         buyingPrice: +buyingPrice, sellingPrice: +sellingPrice, stockQty: +stockQty,
         reorderLevel: +reorderLevel, status }
     });
+    await inventorySync.syncFromSource({
+      sourceModule: "auto", sourceId: data.id, stationId,
+      name: data.name, category: data.category, unit: "pcs",
+      currentQty: data.stockQty, reorderLevel: data.reorderLevel,
+      costPrice: data.buyingPrice, sellingPrice: data.sellingPrice, status: data.status,
+    });
     res.status(201).json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
@@ -242,6 +247,12 @@ exports.updatePart = async (req, res) => {
         ...(reorderLevel != null && { reorderLevel: +reorderLevel }),
         status }
     });
+    await inventorySync.syncFromSource({
+      sourceModule: "auto", sourceId: data.id, stationId: data.stationId,
+      name: data.name, category: data.category, unit: "pcs",
+      currentQty: data.stockQty, reorderLevel: data.reorderLevel,
+      costPrice: data.buyingPrice, sellingPrice: data.sellingPrice, status: data.status,
+    });
     res.json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
@@ -249,6 +260,7 @@ exports.updatePart = async (req, res) => {
 exports.deletePart = async (req, res) => {
   try {
     await prisma.autoPart.delete({ where: { id: req.params.id } });
+    await inventorySync.deleteSource("auto", req.params.id);
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
@@ -285,15 +297,14 @@ exports.createPricing = async (req, res) => {
 
 exports.updatePricing = async (req, res) => {
   try {
+    const existing = await prisma.autoServicePrice.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Pricing not found" });
     const { serviceName, category, labourCost, partsEstimate, duration, warranty, status } = req.body;
-    const lc = labourCost != null ? +labourCost : undefined;
-    const pe = partsEstimate != null ? +partsEstimate : undefined;
+    const lc = labourCost != null ? +labourCost : existing.labourCost;
+    const pe = partsEstimate != null ? +partsEstimate : existing.partsEstimate;
     const data = await prisma.autoServicePrice.update({
       where: { id: req.params.id },
-      data: { serviceName, category, ...(lc != null && { labourCost: lc }),
-        ...(pe != null && { partsEstimate: pe }),
-        ...(lc != null && pe != null && { totalPrice: lc + pe }),
-        duration, warranty, status }
+      data: { serviceName, category, labourCost: lc, partsEstimate: pe, totalPrice: lc + pe, duration, warranty, status }
     });
     res.json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }

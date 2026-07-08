@@ -1,32 +1,34 @@
 "use strict";
 const { Router } = require("express");
 const { authenticate } = require("../middleware/auth");
+const { requirePermission } = require("../middleware/authorize");
+const { requestAction } = require("../controllers/approvalsController");
 const c = require("../controllers/financeController");
 
 const router = Router();
 router.use(authenticate);
 
 // Revenue
-router.get("/revenue",        c.listRevenue);
-router.post("/revenue",       c.createRevenue);
-router.put("/revenue/:id",    c.updateRevenue);
-router.delete("/revenue/:id", c.deleteRevenue);
+router.get("/revenue",        requirePermission("finance.reports.view"),   c.listRevenue);
+router.post("/revenue",       requirePermission("finance.revenue.record"), c.createRevenue);
+router.put("/revenue/:id",    requirePermission("finance.revenue.record"), c.updateRevenue);
+router.delete("/revenue/:id", requirePermission("finance.revenue.record"), requestAction("FinanceRevenue"));
 
 // Expenses
-router.get("/expenses",        c.listExpenses);
-router.post("/expenses",       c.createExpense);
-router.put("/expenses/:id",    c.updateExpense);
-router.delete("/expenses/:id", c.deleteExpense);
+router.get("/expenses",        requirePermission("finance.expenses.view"),    c.listExpenses);
+router.post("/expenses",       requirePermission("finance.expenses.create"),  c.createExpense);
+router.put("/expenses/:id",    requirePermission("finance.expenses.create"),  c.updateExpense);
+router.delete("/expenses/:id", requirePermission("finance.expenses.approve"), requestAction("FinanceExpense"));
 
 // P&L aggregation
-router.get("/pl", c.getProfitLoss);
+router.get("/pl", requirePermission("finance.reports.view"), c.getProfitLoss);
 
 // Budget
-router.get("/budgets",        c.listBudgets);
-router.post("/budgets",       c.upsertBudget);
-router.delete("/budgets/:id", c.deleteBudget);
+router.get("/budgets",        requirePermission("finance.reports.view"),   c.listBudgets);
+router.post("/budgets",       requirePermission("finance.budgets.manage"), c.upsertBudget);
+router.delete("/budgets/:id", requirePermission("finance.budgets.manage"), requestAction("FinanceBudget"));
 
 // Budget vs Actual variance
-router.get("/variance", c.getVariance);
+router.get("/variance", requirePermission("finance.reports.view"), c.getVariance);
 
 module.exports = router;

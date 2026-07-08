@@ -16,6 +16,7 @@
     "db:migrate": "prisma migrate dev",
     "db:migrate:deploy": "prisma migrate deploy",
     "db:seed": "node prisma/seed.js",
+    "db:seed:demo": "node prisma/seed-demo.js",
     "db:studio": "prisma studio",
     "db:reset": "prisma migrate reset --force && node prisma/seed.js",
     "setup": "prisma generate && prisma migrate dev --name init && node prisma/seed.js",

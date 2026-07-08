@@ -303,13 +303,20 @@ describe("Full system e2e flow", () => {
 
   // ── Step 14: Manager voids the fuel sale ─────────────────────────────────
 
-  test("14. Manager voids the fuel sale", async () => {
+  test("14. Manager requests a void, and a different Admin approves it", async () => {
     const res = await request(app)
       .delete(`/api/v1/fuel/sales/${fuelSaleId}`)
       .set("Authorization", `Bearer ${managerToken}`)
       .set("x-station-id", stationId);
 
-    expect([200, 204]).toContain(res.status);
+    expect(res.status).toBe(202);
+    expect(res.body.data.status).toBe("pending");
+
+    const approveRes = await request(app)
+      .post(`/api/v1/approvals/${res.body.data.id}/approve`)
+      .set("Authorization", `Bearer ${newAdminToken}`)
+      .set("x-station-id", stationId);
+    expect(approveRes.status).toBe(200);
   });
 
   // ── Step 15: Attendant cannot void (403) ─────────────────────────────────
