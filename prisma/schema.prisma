@@ -480,6 +480,7 @@ model EmployeeDocument {
 
 model DisciplinaryRecord {
   id          String    @id @default(cuid())
+  caseRef     String?   // human case number (e.g. DISC-2026-ABC123) — nullable so pre-existing rows aren't broken; generated on create going forward
   employeeId  String
   category    String    @default("Misconduct")
   offence     String?   @db.Text
@@ -918,6 +919,24 @@ model WaterInvoice {
   updatedAt   DateTime  @updatedAt
 }
 
+// Admin-editable package pricing (e.g. "20L Bottle" @ Ksh 200, "50L Bottle" @
+// Ksh 350, "Bulk (per litre)" @ Ksh 3) — pricePerLitre for any package is
+// price/litres, so a plain per-litre bulk rate is just a package with
+// litres: 1. Sales/orders pull pricePerLitre from here instead of a free-text
+// field.
+model WaterPricePackage {
+  id        String   @id @default(cuid())
+  stationId String
+  name      String
+  litres    Float
+  price     Float
+  status    String   @default("active")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([stationId])
+}
+
 model AuditLog {
   id         String   @id @default(cuid())
   userId     String
@@ -947,6 +966,7 @@ model ApprovalRequest {
   entityType      String    // e.g. "FuelSale"
   entityId        String
   stationId       String?
+  accountId       String?   // tenant scope — needed since stationId is often null for account-wide entities (Payroll, Role, Client, ...)
   reason          String?   @db.Text
   status          String    @default("pending") // pending | approved | rejected
   requestedBy     String
@@ -961,6 +981,7 @@ model ApprovalRequest {
 
   @@index([module, status])
   @@index([entityType, entityId])
+  @@index([accountId, entityType, status])
 }
 
 // ── Automotive ────────────────────────────────────────────────────────────────
@@ -1193,6 +1214,7 @@ model BizProduct {
   imageUrl             String?  @db.Text
   expiryDate           String?
   requiresPrescription Boolean  @default(false)
+  vatExempt            Boolean  @default(false)
   status               String   @default("active")
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt

@@ -3,6 +3,8 @@ const permissionService = require("../services/permissionService");
 const financeSync = require("../services/financeSyncService");
 const { sendInvoiceEmail } = require("../services/emailService");
 const { buildInvoiceHtml } = require("../utils/invoiceHtml");
+const { getBrandingForStation, wrapPrintHtml } = require("../utils/printDoc");
+const { htmlToPdfBuffer } = require("../services/pdfService");
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -25,6 +27,25 @@ const toISO = (d) => d ? new Date(d + "T00:00:00.000Z") : null;
 const receiptNo = () => `W-${Date.now().toString(36).toUpperCase()}`;
 const orderNo = () => `WO-${Date.now().toString(36).toUpperCase()}`;
 const invoiceNo = () => `WINV-${Date.now().toString(36).toUpperCase()}`;
+
+// Single shared source of truth for "how much water is actually left in the
+// tank" — every draw against produced stock (retail sale, wholesale order,
+// fleet loading) subtracts from the same pool, so a sale can't succeed while
+// an order or distribution run has already committed the same litres, and
+// vice versa. Cancelled orders and voided sales don't count against stock.
+async function getAvailableWater(stationId) {
+  const [prodAgg, salesAgg, orderAgg, distAgg] = await Promise.all([
+    prisma.waterProduction.aggregate({ where: { stationId }, _sum: { netOutput: true } }),
+    prisma.waterSale.aggregate({ where: { stationId, paymentStatus: { not: "voided" } }, _sum: { litres: true } }),
+    prisma.waterOrder.aggregate({ where: { stationId, orderStatus: { not: "cancelled" } }, _sum: { litres: true } }),
+    prisma.waterDistribution.aggregate({ where: { stationId }, _sum: { litresLoaded: true } }),
+  ]);
+  const totalProduced = prodAgg._sum.netOutput ?? 0;
+  const totalSold      = salesAgg._sum.litres      ?? 0;
+  const totalOrdered   = orderAgg._sum.litres       ?? 0;
+  const totalLoaded    = distAgg._sum.litresLoaded ?? 0;
+  return totalProduced - totalSold - totalOrdered - totalLoaded;
+}
 
 // ── Production ────────────────────────────────────────────────────────────────
 
@@ -156,14 +177,7 @@ exports.createSale = async (req, res) => {
     if (!date || litres == null || pricePerLitre == null) return res.status(400).json({ success: false, message: "date, litres, pricePerLitre required" });
     const l = +litres; const p = +pricePerLitre; const d = +discount;
 
-    // Stock validation: available = total net production minus total non-voided sales
-    const [prodAgg, salesAgg] = await Promise.all([
-      prisma.waterProduction.aggregate({ where: { stationId }, _sum: { netOutput: true } }),
-      prisma.waterSale.aggregate({ where: { stationId, paymentStatus: { not: "voided" } }, _sum: { litres: true } }),
-    ]);
-    const totalProduced = prodAgg._sum.netOutput ?? 0;
-    const totalSold     = salesAgg._sum.litres   ?? 0;
-    const available     = totalProduced - totalSold;
+    const available = await getAvailableWater(stationId);
     if (available < l) {
       return res.status(422).json({
         success: false,
@@ -244,6 +258,15 @@ exports.createOrder = async (req, res) => {
       paymentStatus = "pending", orderStatus = "pending", processedBy, deliveredBy, deliveryAddress, deliveryDate, notes } = req.body;
     if (!date || !client || litres == null) return res.status(400).json({ success: false, message: "date, client, litres required" });
     const l = +litres; const p = +pricePerLitre || 0;
+
+    const available = await getAvailableWater(stationId);
+    if (available < l) {
+      return res.status(422).json({
+        success: false,
+        message: `Insufficient water stock: ${available.toFixed(0)}L available, ${l}L requested. Log production first.`,
+      });
+    }
+
     const data = await prisma.waterOrder.create({
       data: { stationId, orderNo: orderNo(), date: toISO(date), client, clientPhone, litres: l, pricePerLitre: p,
         totalAmount: l * p, orderStatus, paymentStatus, paymentMethod, processedBy, deliveredBy,
@@ -300,6 +323,17 @@ exports.createDistribution = async (req, res) => {
     const { date, vehicle, driver, destination, litresLoaded, litresDelivered = 0, client, status = "active", departureTime, arrivalTime } = req.body;
     if (!date || litresLoaded == null) return res.status(400).json({ success: false, message: "date and litresLoaded required" });
     const ll = +litresLoaded; const ld = +litresDelivered;
+    if (ll < 0 || ld < 0) return res.status(422).json({ success: false, message: "Litres cannot be negative" });
+    if (ld > ll) return res.status(422).json({ success: false, message: `Delivered litres (${ld}) cannot exceed loaded litres (${ll})` });
+
+    const available = await getAvailableWater(stationId);
+    if (available < ll) {
+      return res.status(422).json({
+        success: false,
+        message: `Insufficient water stock: ${available.toFixed(0)}L available, ${ll}L to load. Log production first.`,
+      });
+    }
+
     const data = await prisma.waterDistribution.create({
       data: { stationId, date: toISO(date), vehicle, driver, destination, litresLoaded: ll, litresDelivered: ld,
         variance: ld - ll, client, status, departureTime, arrivalTime }
@@ -312,11 +346,25 @@ exports.updateDistribution = async (req, res) => {
   try {
     const { date, vehicle, driver, destination, litresLoaded, litresDelivered, client, status, departureTime, arrivalTime } = req.body;
     const ll = litresLoaded != null ? +litresLoaded : undefined; const ld = litresDelivered != null ? +litresDelivered : undefined;
+    if ((ll != null && ll < 0) || (ld != null && ld < 0)) {
+      return res.status(422).json({ success: false, message: "Litres cannot be negative" });
+    }
+    let varianceUpdate = {};
+    if (ll != null || ld != null) {
+      const existing = await prisma.waterDistribution.findUnique({ where: { id: req.params.id }, select: { litresLoaded: true, litresDelivered: true } });
+      if (!existing) return res.status(404).json({ success: false, message: "Distribution run not found" });
+      const effLoaded = ll ?? existing.litresLoaded;
+      const effDelivered = ld ?? existing.litresDelivered;
+      if (effDelivered > effLoaded) {
+        return res.status(422).json({ success: false, message: `Delivered litres (${effDelivered}) cannot exceed loaded litres (${effLoaded})` });
+      }
+      varianceUpdate = { variance: effDelivered - effLoaded };
+    }
     const data = await prisma.waterDistribution.update({
       where: { id: req.params.id },
       data: { ...(date && { date: toISO(date) }), vehicle, driver, destination,
         ...(ll != null && { litresLoaded: ll }), ...(ld != null && { litresDelivered: ld }),
-        ...(ll != null && ld != null && { variance: ld - ll }),
+        ...varianceUpdate,
         client, status, departureTime, arrivalTime }
     });
     res.json({ success: true, data });
@@ -335,9 +383,12 @@ exports.listInvoices = async (req, res) => {
   try {
     const stationId = await resolveStation(req);
     if (!stationId) return res.status(400).json({ success: false, message: "No station context" });
-    const { status, type } = req.query;
+    const { status, type, from, to } = req.query;
     const data = await prisma.waterInvoice.findMany({
-      where: { stationId, ...(status && { status }), ...(type && { type }) },
+      where: {
+        stationId, ...(status && { status }), ...(type && { type }),
+        ...(from || to ? { date: { ...(from && { gte: toISO(from) }), ...(to && { lte: new Date(to + "T23:59:59.999Z") }) } } : {}),
+      },
       orderBy: { date: "desc" }
     });
     res.json({ success: true, data: data.map(i => ({ ...i, items: JSON.parse(i.items || "[]") })) });
@@ -403,6 +454,27 @@ exports.emailInvoice = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
+exports.downloadInvoicePdf = async (req, res) => {
+  try {
+    const stationId = await resolveStation(req);
+    if (!stationId) return res.status(400).json({ success: false, message: "No station context" });
+    const inv = await prisma.waterInvoice.findFirst({ where: { id: req.params.id, stationId } });
+    if (!inv) return res.status(404).json({ success: false, message: "Invoice not found" });
+
+    const bodyHtml = buildInvoiceHtml({ ...inv, items: JSON.parse(inv.items || "[]") });
+    const branding = await getBrandingForStation(stationId);
+    const html = wrapPrintHtml({
+      docTitle: inv.type, docRef: inv.invoiceNo,
+      docDate: new Date(inv.date).toLocaleDateString("en-GB"),
+      branding, bodyHtml,
+    });
+    const pdf = await htmlToPdfBuffer(html);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="${inv.invoiceNo}.pdf"`);
+    res.send(pdf);
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+};
+
 // ── Summary ───────────────────────────────────────────────────────────────────
 
 exports.getSummary = async (req, res) => {
@@ -411,18 +483,64 @@ exports.getSummary = async (req, res) => {
     if (!stationId) return res.status(400).json({ success: false, message: "No station context" });
     const todayStart = new Date(); todayStart.setUTCHours(0, 0, 0, 0);
     const todayEnd   = new Date(); todayEnd.setUTCHours(23, 59, 59, 999);
-    const [sales, production, equipment, prodAgg, salesAgg] = await Promise.all([
+    const [sales, production, equipment, availableWater] = await Promise.all([
       prisma.waterSale.findMany({ where: { stationId, date: { gte: todayStart, lte: todayEnd }, paymentStatus: { not: "voided" } } }),
       prisma.waterProduction.findMany({ where: { stationId, date: { gte: todayStart, lte: todayEnd } } }),
       prisma.waterEquipment.findMany({ where: { stationId } }),
-      prisma.waterProduction.aggregate({ where: { stationId }, _sum: { netOutput: true } }),
-      prisma.waterSale.aggregate({ where: { stationId, paymentStatus: { not: "voided" } }, _sum: { litres: true } }),
+      getAvailableWater(stationId),
     ]);
     const todayRevenue = sales.reduce((s, r) => s + r.totalAmount, 0);
     const todayLitresSold = sales.reduce((s, r) => s + r.litres, 0);
     const todayProduced = production.reduce((s, r) => s + r.netOutput, 0);
     const maintenanceEquipment = equipment.filter(e => e.status === "maintenance").length;
-    const availableWater = (prodAgg._sum.netOutput ?? 0) - (salesAgg._sum.litres ?? 0);
     res.json({ success: true, data: { todayRevenue, todayLitresSold, todayProduced, totalEquipment: equipment.length, maintenanceEquipment, availableWater } });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+};
+
+// ── Price packages ────────────────────────────────────────────────────────────
+
+exports.listPricePackages = async (req, res) => {
+  try {
+    const stationId = await resolveStation(req);
+    if (!stationId) return res.status(400).json({ success: false, message: "No station context" });
+    const { status } = req.query;
+    const data = await prisma.waterPricePackage.findMany({
+      where: { stationId, ...(status && { status }) },
+      orderBy: { litres: "asc" }
+    });
+    res.json({ success: true, data });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+};
+
+exports.createPricePackage = async (req, res) => {
+  try {
+    const stationId = await resolveStation(req);
+    if (!stationId) return res.status(400).json({ success: false, message: "No station context" });
+    const { name, litres, price, status = "active" } = req.body;
+    if (!name || litres == null || price == null) return res.status(400).json({ success: false, message: "name, litres and price are required" });
+    if (+litres <= 0) return res.status(422).json({ success: false, message: "Litres must be greater than 0" });
+    const data = await prisma.waterPricePackage.create({
+      data: { stationId, name, litres: +litres, price: +price, status }
+    });
+    res.status(201).json({ success: true, data });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+};
+
+exports.updatePricePackage = async (req, res) => {
+  try {
+    const { name, litres, price, status } = req.body;
+    if (litres != null && +litres <= 0) return res.status(422).json({ success: false, message: "Litres must be greater than 0" });
+    const data = await prisma.waterPricePackage.update({
+      where: { id: req.params.id },
+      data: { name, ...(litres != null && { litres: +litres }), ...(price != null && { price: +price }), status }
+    });
+    res.json({ success: true, data });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+};
+
+exports.deletePricePackage = async (req, res) => {
+  try {
+    await prisma.waterPricePackage.delete({ where: { id: req.params.id } });
+    res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };

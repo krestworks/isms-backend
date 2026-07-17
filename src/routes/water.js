@@ -46,5 +46,12 @@ router.post("/invoices",        requirePermission("water.invoices.issue"),      
 router.put("/invoices/:id",     requirePermission("water.invoices.issue"),      ctrl.updateInvoice);
 router.delete("/invoices/:id",  requirePermission("water.invoices.issue"),      requestAction("WaterInvoice"));
 router.post("/invoices/:id/email", requirePermission("water.invoices.issue"),   ctrl.emailInvoice);
+router.get("/invoices/:id/pdf", requirePermission("water.production.view"),     ctrl.downloadInvoicePdf);
+
+// Price packages
+router.get("/price-packages",       requirePermission("water.production.view"), ctrl.listPricePackages);
+router.post("/price-packages",      requirePermission("water.pricing.manage"),  ctrl.createPricePackage);
+router.put("/price-packages/:id",   requirePermission("water.pricing.manage"),  ctrl.updatePricePackage);
+router.delete("/price-packages/:id",requirePermission("water.pricing.manage"),  ctrl.deletePricePackage);
 
 module.exports = router;

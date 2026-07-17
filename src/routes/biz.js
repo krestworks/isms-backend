@@ -51,6 +51,7 @@ router.delete("/purchase-orders/:id",          requirePermission("business.order
 router.get   ("/sales",             requirePermission("business.sales.view"),  c.listSales);
 router.post  ("/sales",             requirePermission("business.pos.record"),  c.createSale);
 router.post  ("/sales/:id/void",    requirePermission("business.pos.void"),    requestAction("BizSale"));
+router.get   ("/sales/:id/receipt.pdf", requirePermission("business.sales.view"), c.downloadReceiptPdf);
 
 // ── Payments (Pesapal gateway) ────────────────────────────────────────────────
 router.post  ("/payments/initiate",                requirePermission("business.pos.record"), c.initiatePayment);

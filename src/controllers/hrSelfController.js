@@ -4,6 +4,9 @@
 // Each function scopes itself to the caller's own Employee record via userId.
 const prisma = require("../config/prisma");
 const { calcWorkingDays, cancelLeaveRequestCore, adjustLeaveRequestCore } = require("./hrLeavesController");
+const { buildPayslipBodyHtml } = require("./hrPayrollController");
+const { getBrandingForStation, wrapPrintHtml } = require("../utils/printDoc");
+const { htmlToPdfBuffer } = require("../services/pdfService");
 
 const EMPLOYEE_INCLUDE = {
   user: { select: { id: true, name: true, email: true, phone: true, activeRole: true, status: true } },
@@ -405,6 +408,43 @@ async function getMyPayroll(req, res, next) {
   } catch (err) { next(err); }
 }
 
+// ── GET /hr/self/payroll/:id/pdf ────────────────────────────────────────────────
+
+async function getMyPayrollPdf(req, res, next) {
+  try {
+    const emp = await resolveEmployee(req.user.sub);
+    if (!emp) return res.status(404).json({ success: false, message: "No employee record linked to your account" });
+
+    const rec = await prisma.payroll.findUnique({
+      where: { id: req.params.id },
+      include: {
+        employee: {
+          select: {
+            id: true, employeeNumber: true, kraPin: true, name: true,
+            user:       { select: { name: true, email: true } },
+            department: { select: { name: true } },
+            jobTitle:   { select: { title: true } },
+          },
+        },
+      },
+    });
+    if (!rec || rec.employeeId !== emp.id) return res.status(404).json({ success: false, message: "Payroll record not found" });
+
+    const empRecord = rec.employee;
+    const name = empRecord?.user?.name ?? empRecord?.name ?? "Employee";
+    const bodyHtml = buildPayslipBodyHtml({ rec, emp: empRecord, name });
+    const branding = await getBrandingForStation(rec.stationId);
+    const html = wrapPrintHtml({
+      docTitle: "PAYSLIP", docRef: `${empRecord.employeeNumber ?? "—"}/${rec.month}`, docDate: `Period: ${rec.month}`,
+      branding, bodyHtml,
+    });
+    const pdf = await htmlToPdfBuffer(html);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="payslip-${rec.month}.pdf"`);
+    res.send(pdf);
+  } catch (err) { next(err); }
+}
+
 // ── GET /hr/self/performance ──────────────────────────────────────────────────
 
 async function getMyPerformance(req, res, next) {
@@ -496,6 +536,7 @@ module.exports = {
   getMyDisciplinary,
   getMyDocuments,
   getMyPayroll,
+  getMyPayrollPdf,
   getMyPerformance,
   getMyNotifications, markNotificationRead, markAllNotificationsRead, clearNotifications,
 };

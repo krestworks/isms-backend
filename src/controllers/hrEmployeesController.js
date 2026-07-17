@@ -569,6 +569,7 @@ async function createDisciplinaryRecord(req, res, next) {
     const record = await prisma.disciplinaryRecord.create({
       data: {
         employeeId,
+        caseRef: `DISC-${new Date().getFullYear()}-${Date.now().toString(36).toUpperCase()}`,
         category: category || "Misconduct",
         offence:  offence  || null,
         description,

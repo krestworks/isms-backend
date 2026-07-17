@@ -273,6 +273,13 @@ describe("Tier 1 registrations — Water (production, equipment, order, distribu
   });
 
   test("WaterOrder delete is approvable", async () => {
+    // The production batch logged above was deleted by the previous test (that's
+    // what it was testing), so orders/distribution now draw from the same shared
+    // stock pool with nothing left — log a fresh batch that stays around for both
+    // of the stock-consuming tests below.
+    await api(managerToken).post("/api/v1/water/production").send({
+      date: today(), shift: "Afternoon", litresProduced: 10000, litresWasted: 0, operator: "Approvals Operator",
+    });
     const o = await api(managerToken).post("/api/v1/water/orders").send({
       date: today(), client: "Approvals Estates", litres: 5000, pricePerLitre: 3.5,
     });

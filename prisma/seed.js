@@ -88,6 +88,7 @@ const ALL_PERMISSIONS = [
   { code: "water.distribution.view",        category: "water",         description: "View water distribution (legacy)" },
   { code: "water.distribution.record",      category: "water",         description: "Record water distribution (legacy)" },
   { code: "water.invoices.issue",           category: "water",         description: "Issue water invoices" },
+  { code: "water.pricing.manage",           category: "water",         description: "Manage water package/bulk pricing" },
   { code: "water.reports.view",             category: "water",         description: "View water production reports" },
   { code: "water.shifts.open",              category: "water",         description: "Open water shift" },
   { code: "water.shifts.close",             category: "water",         description: "Close water shift" },

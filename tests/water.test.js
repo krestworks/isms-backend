@@ -260,16 +260,19 @@ describe("Water orders", () => {
   });
 
   test("Manager creates a client order", async () => {
+    // Kept within the 5900L available from the "Water production" describe block above
+    // (orders now draw from the same shared stock pool as sales — see waterController's
+    // getAvailableWater — so this can no longer request more than what's been produced).
     const res = await stationHeader(managerToken).post("/api/v1/water/orders").send({
       date: new Date().toISOString().split("T")[0],
       client: "Kiambu Estates Ltd",
       clientPhone: "+254700111222",
-      litres: 10000,
+      litres: 2000,
       pricePerLitre: 3.5,
       deliveryAddress: "Kiambu Road, Nairobi",
     });
     expect(res.status).toBe(201);
-    expect(res.body.data.totalAmount).toBe(35000);
+    expect(res.body.data.totalAmount).toBe(7000);
     expect(res.body.data.orderStatus).toBe("pending");
     orderId = res.body.data.id;
   });
@@ -302,6 +305,13 @@ describe("Water orders", () => {
     expect(res.status).toBe(403);
   });
 
+  test("ordering more than the remaining available stock is rejected (422)", async () => {
+    const res = await stationHeader(managerToken).post("/api/v1/water/orders").send({
+      date: new Date().toISOString().split("T")[0], client: "Overreach Ltd", litres: 999999, pricePerLitre: 3.5,
+    });
+    expect(res.status).toBe(422);
+  });
+
   test("Manager cancels an order", async () => {
     const created = await stationHeader(managerToken).post("/api/v1/water/orders").send({
       date: new Date().toISOString().split("T")[0], client: "Cancel Test Client", litres: 200, pricePerLitre: 3.5,
@@ -319,6 +329,20 @@ describe("Water distribution", () => {
   test("date and litresLoaded are required", async () => {
     const res = await stationHeader(managerToken).post("/api/v1/water/distribution").send({ vehicle: "KAA 123B" });
     expect(res.status).toBe(400);
+  });
+
+  test("delivered litres cannot exceed loaded litres (422)", async () => {
+    const res = await stationHeader(managerToken).post("/api/v1/water/distribution").send({
+      date: new Date().toISOString().split("T")[0], litresLoaded: 100, litresDelivered: 200,
+    });
+    expect(res.status).toBe(422);
+  });
+
+  test("loading more than the remaining available stock is rejected (422)", async () => {
+    const res = await stationHeader(managerToken).post("/api/v1/water/distribution").send({
+      date: new Date().toISOString().split("T")[0], litresLoaded: 999999,
+    });
+    expect(res.status).toBe(422);
   });
 
   test("Manager records a distribution run", async () => {

@@ -468,13 +468,17 @@ describe("HR Leave adjust & cancel — refunds and in-progress rules", () => {
 
   test("staff can cancel their own Approved-but-not-yet-started request — days refunded from used, attendance cleared", async () => {
     if (!employeeId) return;
-    const start = daysFromToday(20);
-    const end = daysFromToday(22);
+    // Offsets 18-24 and 32-38 collide with the fixed 2026-08-03..09 / 2026-08-17..23
+    // leave requests created in "HR Leave day calculation" above (overlap check is
+    // cross-leave-type) — stay in the 25-31 gap between those two windows.
+    const start = daysFromToday(26);
+    const end = daysFromToday(28);
     const sub = await request(app)
       .post("/api/v1/hr/self/leaves")
       .set("Authorization", `Bearer ${attendantToken}`)
       .set("x-station-id", stationId)
       .send({ leaveTypeId: adjustLeaveTypeId, startDate: start, endDate: end, reason: "Approved cancel test" });
+    expect(sub.status).toBe(201);
     const reqId = sub.body.data.id;
     const approve = await request(app)
       .put(`/api/v1/hr/leaves/${reqId}/approve`)
@@ -543,14 +547,18 @@ describe("HR Leave adjust & cancel — refunds and in-progress rules", () => {
 
   test("staff can shorten their own not-yet-started Approved leave — extra days refunded, freed attendance removed", async () => {
     if (!employeeId) return;
-    const start = daysFromToday(33);
-    const originalEnd = daysFromToday(37);
-    const newEnd = daysFromToday(34);
+    // Offsets 32-38 collide with the fixed 2026-08-17..23 leave request created in
+    // "HR Leave day calculation" above (overlap check is cross-leave-type) — use
+    // the 39-49 gap before the "ownership test" below, which occupies 50-51.
+    const start = daysFromToday(40);
+    const originalEnd = daysFromToday(44);
+    const newEnd = daysFromToday(41);
     const sub = await request(app)
       .post("/api/v1/hr/self/leaves")
       .set("Authorization", `Bearer ${attendantToken}`)
       .set("x-station-id", stationId)
       .send({ leaveTypeId: adjustLeaveTypeId, startDate: start, endDate: originalEnd, reason: "Shorten test" });
+    expect(sub.status).toBe(201);
     const reqId = sub.body.data.id;
     const originalDays = sub.body.data.days;
     await request(app)
@@ -571,7 +579,7 @@ describe("HR Leave adjust & cancel — refunds and in-progress rules", () => {
     const after = await getBalance(adjustLeaveTypeId);
     expect(after.used).toBe(before.used - (originalDays - res.body.data.days));
 
-    const freedFrom = daysFromToday(35);
+    const freedFrom = daysFromToday(42);
     const att = await request(app)
       .get(`/api/v1/hr/attendance?employeeId=${employeeId}&from=${freedFrom}&to=${originalEnd}&status=OnLeave&limit=50`)
       .set("Authorization", `Bearer ${managerToken}`)

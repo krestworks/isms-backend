@@ -54,7 +54,7 @@ async function writeAudit({ userId, action, subject, detail, module, entityType,
 }
 
 /** Requests a registered action. Does NOT execute it — creates a pending approval. */
-async function createRequest({ entityType, entityId, stationId, reason, userId }) {
+async function createRequest({ entityType, entityId, stationId, accountId, reason, userId }) {
   const reg = getRegistration(entityType);
   if (!reg) throw Object.assign(new Error(`Unknown approval action for entity type: ${entityType}`), { status: 400 });
 
@@ -62,7 +62,7 @@ async function createRequest({ entityType, entityId, stationId, reason, userId }
   const request = await prisma.approvalRequest.create({
     data: {
       module: reg.module, actionKey: reg.actionKey, entityType, entityId,
-      stationId: stationId || null, reason: reason || null,
+      stationId: stationId || null, accountId: accountId || null, reason: reason || null,
       requestedBy: userId, requestedByName,
     },
   });
@@ -177,4 +177,14 @@ function attachLabel(request) {
   return { ...request, label: reg?.label || request.actionKey };
 }
 
-module.exports = { register, getRegistration, createRequest, approveRequest, rejectRequest, listActionable, listMine };
+/** Returns the entityIds with a pending request for a given entityType — used by list views to badge "Pending Deletion".
+ *  Scoped by accountId (the tenant boundary — works even for account-wide entities with a null stationId);
+ *  `accountId: null` means unrestricted (SuperAdmin). */
+async function listPendingEntityIds({ entityType, accountId }) {
+  const where = { entityType, status: "pending" };
+  if (accountId) where.accountId = accountId;
+  const requests = await prisma.approvalRequest.findMany({ where, select: { entityId: true } });
+  return requests.map(r => r.entityId);
+}
+
+module.exports = { register, getRegistration, createRequest, approveRequest, rejectRequest, listActionable, listMine, listPendingEntityIds };

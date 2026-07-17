@@ -260,7 +260,7 @@ exports.listPOs = async (req, res) => {
   try {
     const stationId = await resolveStation(req);
     const accountId = req.user.accountId ?? null;
-    const { status, paymentStatus, page = "1", limit = "25" } = req.query;
+    const { status, paymentStatus, from, to, page = "1", limit = "25" } = req.query;
     const pageNum  = Math.max(1, +page || 1);
     const limitNum = Math.min(100, Math.max(1, +limit || 25));
 
@@ -268,6 +268,11 @@ exports.listPOs = async (req, res) => {
     if (status)        where.status        = status;
     if (paymentStatus) where.paymentStatus = paymentStatus;
     if (accountId)     where.accountId     = accountId;
+    if (from || to) {
+      where.orderDate = {};
+      if (from) where.orderDate.gte = new Date(from);
+      if (to)   where.orderDate.lte = new Date(to + "T23:59:59.999Z");
+    }
     if (stationId) {
       where.stationId = stationId;
     } else if (accountId) {
@@ -364,13 +369,18 @@ exports.listGRNs = async (req, res) => {
   try {
     const stationId = await resolveStation(req);
     const accountId = req.user.accountId ?? null;
-    const { status, page = "1", limit = "25" } = req.query;
+    const { status, from, to, page = "1", limit = "25" } = req.query;
     const pageNum  = Math.max(1, +page || 1);
     const limitNum = Math.min(100, Math.max(1, +limit || 25));
 
     const where = {};
     if (status)    where.status    = status;
     if (accountId) where.accountId = accountId;
+    if (from || to) {
+      where.receiptDate = {};
+      if (from) where.receiptDate.gte = new Date(from);
+      if (to)   where.receiptDate.lte = new Date(to + "T23:59:59.999Z");
+    }
     if (stationId) {
       where.stationId = stationId;
     } else if (accountId) {

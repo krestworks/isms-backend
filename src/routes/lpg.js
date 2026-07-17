@@ -44,5 +44,6 @@ router.post("/invoices",        requirePermission("lpg.invoices.issue"),    ctrl
 router.put("/invoices/:id",     requirePermission("lpg.invoices.issue"),    ctrl.updateInvoice);
 router.delete("/invoices/:id",  requirePermission("lpg.invoices.issue"),    requestAction("LpgInvoice"));
 router.post("/invoices/:id/email", requirePermission("lpg.invoices.issue"), ctrl.emailInvoice);
+router.get("/invoices/:id/pdf", requirePermission("lpg.sales.view"),       ctrl.downloadInvoicePdf);
 
 module.exports = router;

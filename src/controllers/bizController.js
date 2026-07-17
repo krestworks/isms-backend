@@ -4,6 +4,9 @@ const pesapal = require("../services/pesapalService");
 const { resolveStation, canAccessStation, stationScopeWhere } = require("../middleware/station");
 const inventorySync = require("../services/inventorySyncService");
 const financeSync = require("../services/financeSyncService");
+const { getBrandingForStation } = require("../utils/printDoc");
+const { buildReceiptHtml } = require("../utils/receiptHtml");
+const { htmlToPdfBuffer } = require("../services/pdfService");
 
 const today = () => new Date().toISOString().split("T")[0];
 const saleRef  = () => "BS-"  + Date.now().toString(36).toUpperCase();
@@ -136,7 +139,7 @@ async function createProduct(req, res) {
   try {
     const { businessId, name, categoryId, categoryName, sku, barcode, description,
             markedPrice, price, costPrice, unit, stockQty, reorderLevel, imageUrl,
-            expiryDate, requiresPrescription, status } = req.body;
+            expiryDate, requiresPrescription, vatExempt, status } = req.body;
     if (!businessId || !name) return err(res, "businessId and name required", 400);
     const p = await prisma.bizProduct.create({
       data: {
@@ -146,6 +149,7 @@ async function createProduct(req, res) {
         stockQty: stockQty ?? 0, reorderLevel: reorderLevel ?? 5,
         imageUrl: imageUrl || null,
         expiryDate, requiresPrescription: requiresPrescription ?? false,
+        vatExempt: vatExempt ?? false,
         status: status ?? "active",
       },
     });
@@ -277,10 +281,15 @@ async function deleteSupplier(req, res) {
 
 async function listPurchaseOrders(req, res) {
   try {
-    const { businessId, status } = req.query;
+    const { businessId, status, from, to } = req.query;
     if (!businessId) return err(res, "businessId required", 400);
     const where = { businessId };
     if (status) where.status = status;
+    if (from || to) {
+      where.orderDate = {};
+      if (from) where.orderDate.gte = from;
+      if (to)   where.orderDate.lte = to;
+    }
     const data = await prisma.bizPurchaseOrder.findMany({ where, orderBy: { createdAt: "desc" } });
     const parsed = data.map(o => ({ ...o, items: safeJson(o.items, []) }));
     ok(res, parsed);
@@ -359,6 +368,26 @@ async function listSales(req, res) {
     }
     const data = await prisma.bizSale.findMany({ where, orderBy: { createdAt: "desc" } });
     ok(res, data.map(s => ({ ...s, items: safeJson(s.items, []) })));
+  } catch (e) { err(res, e.message); }
+}
+
+async function downloadReceiptPdf(req, res) {
+  try {
+    const sale = await prisma.bizSale.findUnique({ where: { id: req.params.id } });
+    if (!sale) return err(res, "Sale not found", 404);
+    const business = await prisma.bizBusiness.findUnique({ where: { id: sale.businessId } });
+    if (!business) return err(res, "Business not found", 404);
+    if (!await canAccessStation(req, business.stationId)) return err(res, "Access denied", 403);
+
+    const branding = await getBrandingForStation(business.stationId);
+    const html = buildReceiptHtml({
+      sale: { ...sale, items: safeJson(sale.items, []) },
+      business, branding, branch: branding.stationName,
+    });
+    const pdf = await htmlToPdfBuffer(html, { width: "80mm", margin: { top: "6mm", bottom: "6mm", left: "4mm", right: "4mm" } });
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="receipt-${sale.saleRef}.pdf"`);
+    res.send(pdf);
   } catch (e) { err(res, e.message); }
 }
 
@@ -941,7 +970,7 @@ module.exports = {
   getProductByBarcode,
   listSuppliers, createSupplier, updateSupplier, deleteSupplier,
   listPurchaseOrders, createPurchaseOrder, updatePurchaseOrder, receivePurchaseOrder, deletePurchaseOrderCore,
-  listSales, createSale, voidSaleCore,
+  listSales, createSale, voidSaleCore, downloadReceiptPdf,
   initiatePayment, checkPaymentStatus, cancelPayment, handleIPN,
   listStockMovements,
   listExpenses, createExpense, updateExpense, deleteExpenseCore,

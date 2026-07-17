@@ -42,6 +42,7 @@ router.get   ("/self/shifts",               self.getMyShifts);
 router.get   ("/self/disciplinary",                    self.getMyDisciplinary);
 router.get   ("/self/documents",                       self.getMyDocuments);
 router.get   ("/self/payroll",                         self.getMyPayroll);
+router.get   ("/self/payroll/:id/pdf",                 self.getMyPayrollPdf);
 router.get   ("/self/performance",                     self.getMyPerformance);
 router.get   ("/self/notifications",                   self.getMyNotifications);
 router.put   ("/self/notifications/mark-all-read",     self.markAllNotificationsRead);
@@ -163,6 +164,7 @@ router.get   ("/payroll/batches/:id",            requirePermission("hr.payroll.v
 router.get   ("/payroll",                        requirePermission("hr.payroll.view"),    payroll.listPayrolls);
 router.post  ("/payroll",                        requirePermission("hr.payroll.process"), payroll.createPayroll);
 router.post  ("/payroll/:id/send-payslip",       requirePermission("hr.payroll.view"),    payroll.sendPayslip);
+router.get   ("/payroll/:id/pdf",                requirePermission("hr.payroll.view"),    payroll.downloadPayslipPdf);
 router.put   ("/payroll/:id",                    requirePermission("hr.payroll.process"), payroll.updatePayroll);
 router.delete("/payroll/:id",                    requirePermission("hr.payroll.process"), requestAction("Payroll"));
 

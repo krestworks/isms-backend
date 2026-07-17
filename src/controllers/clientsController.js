@@ -109,13 +109,18 @@ async function deleteCoupon(req, res) {
 
 async function listOrders(req, res) {
   try {
-    const { status, module, clientId, page = "1", limit = "50" } = req.query;
+    const { status, module, clientId, from, to, page = "1", limit = "50" } = req.query;
     const pageNum  = Math.max(1, parseInt(page,  10) || 1);
     const limitNum = Math.min(200, Math.max(1, parseInt(limit, 10) || 50));
     const where = await stationScopeWhere(req);
     if (status)   where.status   = status;
     if (module)   where.module   = module;
     if (clientId) where.clientId = clientId;
+    if (from || to) {
+      where.orderDate = {};
+      if (from) where.orderDate.gte = from;
+      if (to)   where.orderDate.lte = to;
+    }
     const [data, total] = await prisma.$transaction([
       prisma.clientOrder.findMany({ where, orderBy: { createdAt: "desc" }, skip: (pageNum - 1) * limitNum, take: limitNum }),
       prisma.clientOrder.count({ where }),

@@ -4,6 +4,8 @@ const financeSync = require("../services/financeSyncService");
 const inventorySync = require("../services/inventorySyncService");
 const { sendInvoiceEmail } = require("../services/emailService");
 const { buildInvoiceHtml } = require("../utils/invoiceHtml");
+const { getBrandingForStation, wrapPrintHtml } = require("../utils/printDoc");
+const { htmlToPdfBuffer } = require("../services/pdfService");
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -382,9 +384,12 @@ exports.listInvoices = async (req, res) => {
   try {
     const stationId = await resolveStation(req);
     if (!stationId) return res.status(400).json({ success: false, message: "No station context" });
-    const { paymentStatus, type } = req.query;
+    const { paymentStatus, type, from, to } = req.query;
     const data = await prisma.lpgInvoice.findMany({
-      where: { stationId, ...(paymentStatus && { paymentStatus }), ...(type && { type }) },
+      where: {
+        stationId, ...(paymentStatus && { paymentStatus }), ...(type && { type }),
+        ...(from || to ? { date: { ...(from && { gte: toISO(from) }), ...(to && { lte: new Date(to + "T23:59:59.999Z") }) } } : {}),
+      },
       orderBy: { date: "desc" }
     });
     res.json({ success: true, data: data.map(i => ({ ...i, items: JSON.parse(i.items || "[]") })) });
@@ -452,6 +457,27 @@ exports.emailInvoice = async (req, res) => {
     if (result.dev) return res.json({ success: true, message: `[DEV] Invoice email logged to console for ${email}`, dev: true });
     if (!result.sent) return res.status(500).json({ success: false, message: result.reason || "Failed to send email" });
     res.json({ success: true, message: `Invoice emailed to ${email}` });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+};
+
+exports.downloadInvoicePdf = async (req, res) => {
+  try {
+    const stationId = await resolveStation(req);
+    if (!stationId) return res.status(400).json({ success: false, message: "No station context" });
+    const inv = await prisma.lpgInvoice.findFirst({ where: { id: req.params.id, stationId } });
+    if (!inv) return res.status(404).json({ success: false, message: "Invoice not found" });
+
+    const bodyHtml = buildInvoiceHtml({ ...inv, items: JSON.parse(inv.items || "[]") });
+    const branding = await getBrandingForStation(stationId);
+    const html = wrapPrintHtml({
+      docTitle: inv.type === "receipt" ? "RECEIPT" : "TAX INVOICE", docRef: inv.invoiceNo,
+      docDate: new Date(inv.date).toLocaleDateString("en-GB"),
+      branding, bodyHtml,
+    });
+    const pdf = await htmlToPdfBuffer(html);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="${inv.invoiceNo}.pdf"`);
+    res.send(pdf);
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 

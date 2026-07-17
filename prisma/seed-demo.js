@@ -482,10 +482,18 @@ async function seedHR(ctx, users) {
 async function seedWater(station, days, adminName) {
   console.log(`\nSeeding water module for ${station.name}...`);
 
+  await prisma.waterPricePackage.createMany({
+    data: [
+      { stationId: station.id, name: "20L Bottle",         litres: 20,   price: 200 },
+      { stationId: station.id, name: "50L Bottle",         litres: 50,   price: 350 },
+      { stationId: station.id, name: "Bulk (per litre)",   litres: 1,    price: 3 },
+    ],
+  });
+
   const equipment = await Promise.all([
     prisma.waterEquipment.create({ data: { stationId: station.id, name: "RO Filtration Unit 1", type: "Reverse Osmosis", serialNo: `RO-${rnd(1000, 9999)}`, status: "operational", lastMaintenance: daysAgo(20), nextMaintenance: daysAgo(-40), location: "Production Bay A" } }),
     prisma.waterEquipment.create({ data: { stationId: station.id, name: "Bottling Line 1", type: "Bottling Machine", serialNo: `BL-${rnd(1000, 9999)}`, status: "operational", lastMaintenance: daysAgo(45), nextMaintenance: daysAgo(-15), location: "Production Bay B" } }),
-    prisma.waterEquipment.create({ data: { stationId: station.id, name: "Backup Generator", type: "Generator", serialNo: `GEN-${rnd(1000, 9999)}`, status: "under_maintenance", lastMaintenance: daysAgo(2), nextMaintenance: daysAgo(-88), location: "Utility Room" } }),
+    prisma.waterEquipment.create({ data: { stationId: station.id, name: "Backup Generator", type: "Generator", serialNo: `GEN-${rnd(1000, 9999)}`, status: "maintenance", lastMaintenance: daysAgo(2), nextMaintenance: daysAgo(-88), location: "Utility Room" } }),
   ]);
 
   // Production batches — one per day, occasional rejected/low-yield batch
@@ -498,7 +506,7 @@ async function seedWater(station, days, adminName) {
       stationId: station.id, date, shift: pick(["Morning", "Afternoon"]),
       litresProduced: produced, litresWasted: wasted, netOutput: produced - wasted,
       operator: kenyanName(), machineId: pick(equipment).id,
-      status: wasted > 300 ? "rejected" : "approved",
+      status: "completed",
       notes: wasted > 300 ? "High wastage — nozzle recalibration required" : null,
     });
   }
@@ -558,7 +566,7 @@ async function seedWater(station, days, adminName) {
       stationId: station.id, date: daysAgo(rnd(0, days)), vehicle: `${vehicleReg()}`, driver: kenyanName(),
       destination: pick(["Kasarani", "Ruiru", "Thika", "Juja", "Kikuyu"]),
       litresLoaded: loaded, litresDelivered: delivered, variance: loaded - delivered,
-      client: kenyanName(), status: pick(["completed", "completed", "in_transit"]),
+      client: kenyanName(), status: pick(["completed", "completed", "active"]),
       departureTime: "07:00", arrivalTime: pick(["09:30", "10:15", null]),
     });
   }

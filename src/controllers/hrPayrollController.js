@@ -4,6 +4,8 @@ const { resolveStation, canAccessStation, stationScopeWhere } = require("../midd
 const { KE_BANK_BRANCHES } = require("../data/keBankBranches");
 const { sendPayslipEmail }   = require("../services/emailService");
 const { getAccountStationIds } = require("../middleware/station");
+const { getBrandingForStation, wrapPrintHtml } = require("../utils/printDoc");
+const { htmlToPdfBuffer } = require("../services/pdfService");
 
 const EMPLOYEE_SELECT = {
   id: true,
@@ -15,6 +17,17 @@ const EMPLOYEE_SELECT = {
   department: { select: { id: true, name: true } },
   jobTitle: { select: { id: true, title: true } },
 };
+
+// Splits an already-computed NSSF total back into its Tier I / Tier II parts for
+// payslip display (payroll records only store the combined total). Tier I is
+// recomputed from gross and capped at the stored total; Tier II is the
+// remainder — so the two always add back up to the exact total on record.
+function nssfTier1(nssfTotal, gross) {
+  return Math.min(Math.round(Math.min(gross, 6000) * 0.06), nssfTotal);
+}
+function nssfTier2(nssfTotal, gross) {
+  return Math.max(0, nssfTotal - nssfTier1(nssfTotal, gross));
+}
 
 // ── GET /hr/payroll ───────────────────────────────────────────────────────────
 
@@ -534,8 +547,6 @@ async function sendPayslip(req, res, next) {
     const to   = emp?.user?.email || null;
     if (!to) return res.status(422).json({ success: false, message: "Employee has no email address" });
 
-    const fmt = (n) => Number(n || 0).toLocaleString("en-KE", { minimumFractionDigits: 2 });
-
     // Fetch payroll settings to get employer KRA PIN
     let employerKraPin = "";
     try {
@@ -550,7 +561,77 @@ async function sendPayslip(req, res, next) {
       }
     } catch { /* payroll settings optional */ }
 
-    const payslipHtml = `
+    const payslipHtml = buildPayslipBodyHtml({ rec, emp, name, employerKraPin });
+
+    const result = await sendPayslipEmail({ to, name, month: rec.month, payslipHtml });
+    if (result.dev) {
+      return res.json({ success: true, message: `[DEV] Payslip email logged to console for ${to}`, dev: true });
+    }
+    if (!result.sent) {
+      return res.status(500).json({ success: false, message: result.reason || "Failed to send email" });
+    }
+    res.json({ success: true, message: `Payslip sent to ${to}` });
+  } catch (err) { next(err); }
+}
+
+async function downloadPayslipPdf(req, res, next) {
+  try {
+    const { id } = req.params;
+    const rec = await prisma.payroll.findUnique({
+      where: { id },
+      include: {
+        employee: {
+          select: {
+            id: true, employeeNumber: true, kraPin: true, name: true,
+            user:       { select: { name: true, email: true } },
+            department: { select: { name: true } },
+            jobTitle:   { select: { title: true } },
+          },
+        },
+      },
+    });
+    if (!rec) return res.status(404).json({ success: false, message: "Payroll record not found" });
+    if (!await canAccessStation(req, rec.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
+
+    const emp  = rec.employee;
+    const name = emp?.user?.name || emp?.name || "Employee";
+
+    let employerKraPin = "";
+    try {
+      const rawStation = rec.stationId || "_global_";
+      const cfg = await prisma.stationConfig.findFirst({
+        where: { OR: [{ stationId: rawStation, section: "payroll" }, { stationId: "_global_", section: "payroll" }] },
+        orderBy: { stationId: "desc" },
+      });
+      if (cfg) {
+        const settings = JSON.parse(cfg.data || "{}");
+        employerKraPin = settings.employerKraPin || "";
+      }
+    } catch { /* payroll settings optional */ }
+
+    const bodyHtml = buildPayslipBodyHtml({ rec, emp, name, employerKraPin });
+    const branding = await getBrandingForStation(rec.stationId);
+    const html = wrapPrintHtml({
+      docTitle: "PAYSLIP", docRef: `${emp.employeeNumber ?? "—"}/${rec.month}`, docDate: `Period: ${rec.month}`,
+      branding, bodyHtml,
+    });
+    const pdf = await htmlToPdfBuffer(html);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="payslip-${rec.month}-${emp.employeeNumber || id.slice(-6)}.pdf"`);
+    res.send(pdf);
+  } catch (err) { next(err); }
+}
+
+function _esc(str) {
+  return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** Renders a payslip's EARNINGS/DEDUCTIONS/NET PAY tables — shared by the single-send email, the bulk-send email, and the PDF download so all three channels show the identical breakdown. */
+function buildPayslipBodyHtml({ rec, emp, name, employerKraPin = "" }) {
+  const fmt = (n) => Number(n || 0).toLocaleString("en-KE", { minimumFractionDigits: 2 });
+  return `
 <table style="width:100%;border-collapse:collapse;margin-bottom:12px">
   <tr><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Employee</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(name)}</td><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Emp #</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(emp.employeeNumber || "—")}</td></tr>
   <tr><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Department</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(emp.department?.name || "—")}</td><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Job Title</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(emp.jobTitle?.title || "—")}</td></tr>
@@ -564,11 +645,13 @@ async function sendPayslip(req, res, next) {
   ${rec.transportAllowance > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Transport Allowance</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.transportAllowance)}</td></tr>` : ""}
   ${rec.overtimePay > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Overtime Pay</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.overtimePay)}</td></tr>` : ""}
   <tr><td colspan="2" style="background:#f0f4ff;font-weight:700;border:2px solid #aaa;padding:5px 8px">GROSS PAY</td><td style="background:#f0f4ff;font-weight:700;border:2px solid #aaa;padding:5px 8px;text-align:right">KES ${fmt(rec.grossPay)}</td></tr>
+  ${(rec.benefitInKind ?? 0) > 0 ? `<tr style="background:#fff8e1"><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Benefit in Kind (non-cash, taxable)</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.benefitInKind)}</td></tr>` : ""}
 </table>
 <table style="width:100%;border-collapse:collapse;margin-bottom:12px">
   <tr><td colspan="2" style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8">DEDUCTIONS</td><td style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8;text-align:right">Amount (KES)</td></tr>
-  ${rec.nhif > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">SHA (Social Health Authority)</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.nhif)}</td></tr>` : ""}
-  ${rec.nssf > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">NSSF</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.nssf)}</td></tr>` : ""}
+  ${rec.nhif > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">SHA/SHIF (Social Health Insurance Fund)</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.nhif)}</td></tr>` : ""}
+  ${rec.nssf > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">NSSF Tier I</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(nssfTier1(rec.nssf, rec.grossPay))}</td></tr>` : ""}
+  ${rec.nssf > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">NSSF Tier II</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(nssfTier2(rec.nssf, rec.grossPay))}</td></tr>` : ""}
   ${rec.paye > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">PAYE Tax</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.paye)}</td></tr>` : ""}
   ${rec.otherDeductions > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Other Deductions</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.otherDeductions)}</td></tr>` : ""}
   <tr><td colspan="2" style="background:#fff0f0;color:#b91c1c;font-weight:700;border:2px solid #aaa;padding:5px 8px">TOTAL DEDUCTIONS</td><td style="background:#fff0f0;color:#b91c1c;font-weight:700;border:2px solid #aaa;padding:5px 8px;text-align:right">KES ${fmt(rec.totalDeductions)}</td></tr>
@@ -576,20 +659,6 @@ async function sendPayslip(req, res, next) {
 <table style="width:100%;border-collapse:collapse;margin-bottom:12px">
   <tr><td colspan="2" style="background:#1e3a5f;color:#fff;font-weight:700;font-size:14px;text-align:center;padding:10px;border:1px solid #1e3a5f">NET PAY: KES ${fmt(rec.netPay)}</td></tr>
 </table>`;
-
-    const result = await sendPayslipEmail({ to, name, month: rec.month, payslipHtml });
-    if (result.dev) {
-      return res.json({ success: true, message: `[DEV] Payslip email logged to console for ${to}`, dev: true });
-    }
-    if (!result.sent) {
-      return res.status(500).json({ success: false, message: result.reason || "Failed to send email" });
-    }
-    res.json({ success: true, message: `Payslip sent to ${to}` });
-  } catch (err) { next(err); }
-}
-
-function _esc(str) {
-  return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 // ── POST /hr/payroll/bulk-create ──────────────────────────────────────────────
@@ -781,31 +850,7 @@ async function bulkSendPayslips(req, res, next) {
       const to   = emp?.user?.email;
       if (!to) { failed++; errors.push(`${name}: no email`); continue; }
 
-      const fmt = (n) => Number(n || 0).toLocaleString("en-KE", { minimumFractionDigits: 2 });
-      const payslipHtml = `
-<table style="width:100%;border-collapse:collapse;margin-bottom:12px">
-  <tr><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Employee</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(name)}</td><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Emp #</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(emp.employeeNumber || "—")}</td></tr>
-  <tr><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Department</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(emp.department?.name || "—")}</td><th style="background:#f0f0f0;border:1px solid #ddd;padding:5px 8px;text-align:left">Month</th><td style="border:1px solid #ddd;padding:5px 8px">${_esc(rec.month)}</td></tr>
-</table>
-<table style="width:100%;border-collapse:collapse;margin-bottom:12px">
-  <tr><td colspan="2" style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8">EARNINGS</td><td style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8;text-align:right">Amount (KES)</td></tr>
-  <tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Basic Salary</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.basicSalary)}</td></tr>
-  ${rec.houseAllowance > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">House Allowance</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.houseAllowance)}</td></tr>` : ""}
-  ${rec.transportAllowance > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Transport Allowance</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.transportAllowance)}</td></tr>` : ""}
-  ${rec.overtimePay > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Overtime Pay</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.overtimePay)}</td></tr>` : ""}
-  <tr><td colspan="2" style="background:#f0f4ff;font-weight:700;border:2px solid #aaa;padding:5px 8px">GROSS PAY</td><td style="background:#f0f4ff;font-weight:700;border:2px solid #aaa;padding:5px 8px;text-align:right">KES ${fmt(rec.grossPay)}</td></tr>
-</table>
-<table style="width:100%;border-collapse:collapse;margin-bottom:12px">
-  <tr><td colspan="2" style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8">DEDUCTIONS</td><td style="background:#2563eb;color:#fff;font-weight:700;padding:6px 8px;border:1px solid #1d4ed8;text-align:right">Amount (KES)</td></tr>
-  ${rec.nhif > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">SHA (Social Health Authority)</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.nhif)}</td></tr>` : ""}
-  ${rec.nssf > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">NSSF</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.nssf)}</td></tr>` : ""}
-  ${rec.paye > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">PAYE Tax</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.paye)}</td></tr>` : ""}
-  ${rec.otherDeductions > 0 ? `<tr><td colspan="2" style="border:1px solid #ddd;padding:5px 8px">Other Deductions</td><td style="border:1px solid #ddd;padding:5px 8px;text-align:right">KES ${fmt(rec.otherDeductions)}</td></tr>` : ""}
-  <tr><td colspan="2" style="background:#fff0f0;color:#b91c1c;font-weight:700;border:2px solid #aaa;padding:5px 8px">TOTAL DEDUCTIONS</td><td style="background:#fff0f0;color:#b91c1c;font-weight:700;border:2px solid #aaa;padding:5px 8px;text-align:right">KES ${fmt(rec.totalDeductions)}</td></tr>
-</table>
-<table style="width:100%;border-collapse:collapse;margin-bottom:12px">
-  <tr><td style="background:#1e3a5f;color:#fff;font-weight:700;font-size:14px;text-align:center;padding:10px;border:1px solid #1e3a5f">NET PAY: KES ${fmt(rec.netPay)}</td></tr>
-</table>`;
+      const payslipHtml = buildPayslipBodyHtml({ rec, emp, name });
 
       try {
         const result = await sendPayslipEmail({ to, name, month: rec.month, payslipHtml });
@@ -831,5 +876,6 @@ module.exports = {
   getPayrollSettings, savePayrollSettings,
   getBanks, getBankBranches,
   bulkRunPayroll, bulkCreatePayroll, bulkUpdateStatus, sendPayslip, bulkSendPayslips,
-  listPayrollBatches, getPayrollBatch,
+  listPayrollBatches, getPayrollBatch, downloadPayslipPdf,
+  buildPayslipBodyHtml,
 };

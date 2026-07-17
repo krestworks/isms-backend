@@ -20,6 +20,7 @@ function requestAction(entityType) {
         entityType,
         entityId: req.params.id,
         stationId,
+        accountId: req.user.accountId || null,
         reason: req.body?.reason,
         userId: req.user.sub,
       });
@@ -39,6 +40,18 @@ async function list(req, res) {
   } catch (e) { err(res, e.message, e.status || 500); }
 }
 
+// GET /approvals/pending-ids?entityType=FuelTank — entityIds with a pending delete request, for list-view badges.
+// Scoped to the caller's own account — this is the tenant boundary, not station (account-wide entities
+// like Payroll/Role/Client are requested with a null stationId, so station-only scoping would leak them).
+async function pendingIds(req, res) {
+  try {
+    const { entityType } = req.query;
+    if (!entityType) return err(res, "entityType required", 400);
+    const ids = await approvalService.listPendingEntityIds({ entityType, accountId: req.user.accountId || null });
+    ok(res, ids);
+  } catch (e) { err(res, e.message, e.status || 500); }
+}
+
 async function approve(req, res) {
   try {
     const { request, result } = await approvalService.approveRequest(req.params.id, { userId: req.user.sub });
@@ -53,4 +66,4 @@ async function reject(req, res) {
   } catch (e) { err(res, e.message, e.status || 500); }
 }
 
-module.exports = { requestAction, list, approve, reject };
+module.exports = { requestAction, list, pendingIds, approve, reject };
