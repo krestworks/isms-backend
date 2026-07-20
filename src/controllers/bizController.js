@@ -7,6 +7,7 @@ const financeSync = require("../services/financeSyncService");
 const { getBrandingForStation } = require("../utils/printDoc");
 const { buildReceiptHtml } = require("../utils/receiptHtml");
 const { htmlToPdfBuffer } = require("../services/pdfService");
+const { qrDataUrl } = require("../utils/qrCode");
 
 const today = () => new Date().toISOString().split("T")[0];
 const saleRef  = () => "BS-"  + Date.now().toString(36).toUpperCase();
@@ -35,11 +36,15 @@ function syncProductToInventory(product) {
 
 // ── Businesses ────────────────────────────────────────────────────────────────
 
+function shapeBusiness(b) {
+  return { ...b, paymentDetails: safeJson(b.paymentDetails, null) };
+}
+
 async function listBusinesses(req, res) {
   try {
     const scopeWhere = await stationScopeWhere(req);
     const data = await prisma.bizBusiness.findMany({ where: scopeWhere, orderBy: { name: "asc" } });
-    ok(res, data);
+    ok(res, data.map(shapeBusiness));
   } catch (e) { err(res, e.message); }
 }
 
@@ -48,7 +53,7 @@ async function getBusiness(req, res) {
     const b = await prisma.bizBusiness.findUnique({ where: { id: req.params.id } });
     if (!b) return err(res, "Not found", 404);
     if (!await canAccessStation(req, b.stationId)) return err(res, "Access denied", 403);
-    ok(res, b);
+    ok(res, shapeBusiness(b));
   } catch (e) { err(res, e.message); }
 }
 
@@ -56,12 +61,15 @@ async function createBusiness(req, res) {
   try {
     const stationId = await resolveStation(req);
     if (!stationId) return err(res, "A specific station must be selected to enable a business", 422);
-    const { type, name, taxRate, currency, kraPin, receiptHeader, receiptFooter } = req.body;
+    const { type, name, taxRate, currency, kraPin, receiptHeader, receiptFooter, paymentDetails } = req.body;
     if (!type || !name) return err(res, "type and name required", 400);
     const b = await prisma.bizBusiness.create({
-      data: { stationId, type, name, taxRate: taxRate ?? 16, currency: currency ?? "KES", kraPin: kraPin || null, receiptHeader, receiptFooter },
+      data: {
+        stationId, type, name, taxRate: taxRate ?? 16, currency: currency ?? "KES", kraPin: kraPin || null, receiptHeader, receiptFooter,
+        paymentDetails: paymentDetails ? JSON.stringify(paymentDetails) : null,
+      },
     });
-    ok(res, b, 201);
+    ok(res, shapeBusiness(b), 201);
   } catch (e) { err(res, e.message); }
 }
 
@@ -72,9 +80,10 @@ async function updateBusiness(req, res) {
     if (!await canAccessStation(req, existing.stationId)) return err(res, "Access denied", 403);
     // stationId is never editable via this endpoint — a business can't be
     // reassigned to a different branch/location after creation.
-    const { stationId, ...data } = req.body;
+    const { stationId, paymentDetails, ...data } = req.body;
+    if (paymentDetails !== undefined) data.paymentDetails = paymentDetails ? JSON.stringify(paymentDetails) : null;
     const b = await prisma.bizBusiness.update({ where: { id: req.params.id }, data });
-    ok(res, b);
+    ok(res, shapeBusiness(b));
   } catch (e) { err(res, e.message); }
 }
 
@@ -139,7 +148,7 @@ async function createProduct(req, res) {
   try {
     const { businessId, name, categoryId, categoryName, sku, barcode, description,
             markedPrice, price, costPrice, unit, stockQty, reorderLevel, imageUrl,
-            expiryDate, requiresPrescription, vatExempt, status } = req.body;
+            expiryDate, requiresPrescription, taxCategory, status } = req.body;
     if (!businessId || !name) return err(res, "businessId and name required", 400);
     const p = await prisma.bizProduct.create({
       data: {
@@ -149,7 +158,7 @@ async function createProduct(req, res) {
         stockQty: stockQty ?? 0, reorderLevel: reorderLevel ?? 5,
         imageUrl: imageUrl || null,
         expiryDate, requiresPrescription: requiresPrescription ?? false,
-        vatExempt: vatExempt ?? false,
+        taxCategory: taxCategory || "standard",
         status: status ?? "active",
       },
     });
@@ -380,9 +389,11 @@ async function downloadReceiptPdf(req, res) {
     if (!await canAccessStation(req, business.stationId)) return err(res, "Access denied", 403);
 
     const branding = await getBrandingForStation(business.stationId);
+    const qr = await qrDataUrl(`${business.name}\nReceipt: ${sale.saleRef}\nDate: ${sale.date}\nTotal: KES ${sale.totalAmount}`);
     const html = buildReceiptHtml({
       sale: { ...sale, items: safeJson(sale.items, []) },
       business, branding, branch: branding.stationName,
+      paymentDetails: business.paymentDetails, qrDataUrl: qr,
     });
     const pdf = await htmlToPdfBuffer(html, { width: "80mm", margin: { top: "6mm", bottom: "6mm", left: "4mm", right: "4mm" } });
     res.setHeader("Content-Type", "application/pdf");
@@ -393,7 +404,7 @@ async function downloadReceiptPdf(req, res) {
 
 async function createSale(req, res) {
   try {
-    const { items, businessId, discount = 0, paymentMethod = "Cash", amountPaid, cashier, tableId, tableNo, notes } = req.body;
+    const { items, businessId, discount = 0, paymentMethod = "Cash", amountPaid, cashier, tillNumber, tableId, tableNo, notes } = req.body;
     if (!businessId || !items?.length) return err(res, "businessId and items required", 400);
 
     const business = await prisma.bizBusiness.findUnique({ where: { id: businessId } });
@@ -432,7 +443,7 @@ async function createSale(req, res) {
         data: {
           businessId, saleRef: saleRef(), date: today(),
           items: JSON.stringify(items), subtotal, discount, taxRate, taxAmount, totalAmount,
-          paymentMethod, amountPaid: amountPaid ?? totalAmount, change, cashier, tableId, tableNo, notes,
+          paymentMethod, amountPaid: amountPaid ?? totalAmount, change, cashier, tillNumber, tableId, tableNo, notes,
           status: "paid",
         },
       });
@@ -758,7 +769,7 @@ async function initiatePayment(req, res) {
     const {
       items, businessId, discount = 0,
       paymentMethod, customerPhone,
-      cashier, tableId, tableNo, notes,
+      cashier, tillNumber, tableId, tableNo, notes,
     } = req.body;
 
     if (!businessId || !items?.length) return err(res, "businessId and items required", 400);
@@ -773,8 +784,10 @@ async function initiatePayment(req, res) {
     const taxRate  = business?.taxRate ?? 0;
 
     const subtotal    = items.reduce((s, i) => s + (i.totalPrice ?? i.qty * i.unitPrice), 0);
-    const taxAmount   = Math.round(subtotal * taxRate / 100 * 100) / 100;
-    const totalAmount = Math.max(0, subtotal - discount + taxAmount);
+    // Accept pre-computed tax/total from frontend (respects per-item exempt/zero-rated
+    // categories — see POSTab.tsx) rather than blindly re-flattening at the business rate.
+    const taxAmount   = req.body.taxAmount   != null ? req.body.taxAmount   : Math.round(subtotal * taxRate / 100 * 100) / 100;
+    const totalAmount = req.body.totalAmount != null ? req.body.totalAmount : Math.max(0, subtotal - discount + taxAmount);
 
     const ref = saleRef();
 
@@ -784,7 +797,7 @@ async function initiatePayment(req, res) {
         businessId, saleRef: ref, date: today(),
         items: JSON.stringify(items), subtotal, discount, taxRate, taxAmount, totalAmount,
         paymentMethod, amountPaid: 0, change: 0,
-        cashier: cashier || null, tableId: tableId || null, tableNo: tableNo || null,
+        cashier: cashier || null, tillNumber: tillNumber || null, tableId: tableId || null, tableNo: tableNo || null,
         notes: notes || null,
         status: "pending_payment",
         customerPhone: customerPhone || null,

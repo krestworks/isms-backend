@@ -589,11 +589,17 @@ describe("HR Leave adjust & cancel — refunds and in-progress rules", () => {
 
   test("staff cannot cancel or adjust someone else's leave request", async () => {
     if (!employeeId) return;
+    // A 3-calendar-day span (not 2) — the longest possible weekend run is Sat+Sun,
+    // so 3 consecutive days always contains at least one working day regardless of
+    // which day of the week the suite happens to run on (this leave type excludes
+    // weekends, so a 2-day span landing exactly on a Sat/Sun pair would 422 with
+    // "no working days" and crash this test before it even gets to the assertion).
     const sub = await request(app)
       .post("/api/v1/hr/leaves")
       .set("Authorization", `Bearer ${managerToken}`)
       .set("x-station-id", stationId)
-      .send({ employeeId, leaveTypeId: adjustLeaveTypeId, startDate: daysFromToday(50), endDate: daysFromToday(51), reason: "Ownership test" });
+      .send({ employeeId, leaveTypeId: adjustLeaveTypeId, startDate: daysFromToday(50), endDate: daysFromToday(52), reason: "Ownership test" });
+    expect(sub.status).toBe(201);
     const reqId = sub.body.data.id;
 
     // A second, unrelated employee (the seeded manager has no Employee record

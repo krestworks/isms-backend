@@ -1179,6 +1179,7 @@ model BizBusiness {
   kraPin        String?
   receiptHeader String?
   receiptFooter String?
+  paymentDetails String? @db.Text // JSON: { method: "till"|"paybill"|"bank", tillNumber?, paybillNumber?, paybillAccount?, bankName?, bankAccountName?, bankAccountNumber?, bankBranch? }
   status        String   @default("active")
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
@@ -1214,7 +1215,7 @@ model BizProduct {
   imageUrl             String?  @db.Text
   expiryDate           String?
   requiresPrescription Boolean  @default(false)
-  vatExempt            Boolean  @default(false)
+  taxCategory          String   @default("standard") // standard (16%) | exempt (0%, no input credit) | zero_rated (0%, vatable)
   status               String   @default("active")
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
@@ -1266,6 +1267,7 @@ model BizSale {
   amountPaid         Float    @default(0)
   change             Float    @default(0)
   cashier            String?
+  tillNumber         String?
   tableId            String?
   tableNo            String?
   notes              String?

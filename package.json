@@ -61,7 +61,8 @@
     "nodemailer": "^9.0.0",
     "nodemon": "^3.1.14",
     "openai": "^4.104.0",
-    "puppeteer": "^25.3.0"
+    "puppeteer": "^25.3.0",
+    "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",

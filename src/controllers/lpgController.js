@@ -6,6 +6,8 @@ const { sendInvoiceEmail } = require("../services/emailService");
 const { buildInvoiceHtml } = require("../utils/invoiceHtml");
 const { getBrandingForStation, wrapPrintHtml } = require("../utils/printDoc");
 const { htmlToPdfBuffer } = require("../services/pdfService");
+const { qrDataUrl } = require("../utils/qrCode");
+const { getModulePaymentDetails, invoiceFooterHtml } = require("../utils/paymentDetails");
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -469,10 +471,15 @@ exports.downloadInvoicePdf = async (req, res) => {
 
     const bodyHtml = buildInvoiceHtml({ ...inv, items: JSON.parse(inv.items || "[]") });
     const branding = await getBrandingForStation(stationId);
+    const [paymentDetails, qr] = await Promise.all([
+      getModulePaymentDetails(stationId, "lpg"),
+      qrDataUrl(`${branding.name || "ISMS"}\nInvoice: ${inv.invoiceNo}\nDate: ${inv.date}\nTotal: KES ${inv.totalAmount}`),
+    ]);
     const html = wrapPrintHtml({
       docTitle: inv.type === "receipt" ? "RECEIPT" : "TAX INVOICE", docRef: inv.invoiceNo,
       docDate: new Date(inv.date).toLocaleDateString("en-GB"),
       branding, bodyHtml,
+      footerHtml: invoiceFooterHtml({ paymentDetails, qrDataUrl: qr }),
     });
     const pdf = await htmlToPdfBuffer(html);
     res.setHeader("Content-Type", "application/pdf");

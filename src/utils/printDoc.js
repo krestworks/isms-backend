@@ -26,7 +26,7 @@ async function getBrandingForStation(stationId) {
  * <BrandedDocHeader>, used for both the emailed HTML and the generated PDF so
  * every document looks the same regardless of channel.
  */
-function wrapPrintHtml({ docTitle, docRef, docDate, branding = {}, bodyHtml, extraStyles = "" }) {
+function wrapPrintHtml({ docTitle, docRef, docDate, branding = {}, bodyHtml, footerHtml = "", extraStyles = "" }) {
   const logoHtml = branding.logo
     ? `<img src="${branding.logo}" alt="" style="height:56px;width:56px;object-fit:contain;border-radius:6px">`
     : `<div style="height:56px;width:56px;border-radius:6px;background:#e5e7eb;color:#9ca3af;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700">${escHtml((branding.name || "ISMS").slice(0, 2).toUpperCase())}</div>`;
@@ -60,6 +60,7 @@ function wrapPrintHtml({ docTitle, docRef, docDate, branding = {}, bodyHtml, ext
   </div>
 </div>
 ${bodyHtml}
+${footerHtml}
 </body></html>`;
 }
 
