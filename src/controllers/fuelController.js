@@ -1,8 +1,11 @@
 "use strict";
 const prisma = require("../config/prisma");
-const { resolveStation, stationScopeWhere } = require("../middleware/station");
+const { resolveStation, stationScopeWhere, canAccessStation } = require("../middleware/station");
 const inventorySync = require("../services/inventorySyncService");
 const financeSync = require("../services/financeSyncService");
+const { htmlToPdfBuffer } = require("../services/pdfService");
+const { getBrandingForStation, wrapPrintHtml } = require("../utils/printDoc");
+const { buildSaleReceiptHtml } = require("../utils/saleReceiptHtml");
 
 const FUEL_TYPES    = ["Super", "Diesel", "Kerosene", "V-Power", "Jet A-1", "Heavy Fuel Oil"];
 const TANK_STATUSES = ["operational", "low", "critical", "maintenance"];
@@ -68,6 +71,9 @@ async function updateTank(req, res, next) {
     const { name, fuelType, capacity, currentLevel, lastDipReading, status } = req.body;
     const tank = await prisma.fuelTank.findUnique({ where: { id: req.params.id } });
     if (!tank) return res.status(404).json({ success: false, message: "Tank not found" });
+    if (!await canAccessStation(req, tank.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
 
     if (fuelType && !FUEL_TYPES.includes(fuelType))
       return res.status(422).json({ success: false, message: `fuelType must be one of: ${FUEL_TYPES.join(", ")}` });
@@ -118,6 +124,9 @@ async function recordDip(req, res, next) {
 
     const tank = await prisma.fuelTank.findUnique({ where: { id: req.params.id } });
     if (!tank) return res.status(404).json({ success: false, message: "Tank not found" });
+    if (!await canAccessStation(req, tank.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
 
     const newStatus = reading / tank.capacity < 0.1 ? "critical"
       : reading / tank.capacity < 0.2 ? "low"
@@ -233,6 +242,9 @@ async function updateSale(req, res, next) {
   try {
     const sale = await prisma.fuelSale.findUnique({ where: { id: req.params.id } });
     if (!sale) return res.status(404).json({ success: false, message: "Sale not found" });
+    if (!await canAccessStation(req, sale.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
 
     const { litres, pricePerLitre, discount, attendant, paymentMethod, paymentStatus, customer } = req.body;
     const newLitres = litres != null ? +litres : sale.litres;
@@ -274,6 +286,45 @@ async function voidSaleCore(saleId) {
   if (updatedTank) await syncTankToInventory(updatedTank);
   await financeSync.reverseRevenue({ module: "Fuel", reference: sale.receiptNo });
   return updated;
+}
+
+async function downloadSaleReceiptPdf(req, res, next) {
+  try {
+    const sale = await prisma.fuelSale.findUnique({ where: { id: req.params.id } });
+    if (!sale) return res.status(404).json({ success: false, message: "Sale not found" });
+    if (!await canAccessStation(req, sale.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
+    const branding = await getBrandingForStation(sale.stationId);
+    const bodyHtml = buildSaleReceiptHtml({
+      receiptNo: sale.receiptNo,
+      date: sale.date,
+      details: [
+        { label: "Fuel Type", value: sale.fuelType },
+        { label: "Pump Number", value: sale.pumpNumber },
+        { label: "Litres", value: `${sale.litres.toLocaleString()} L` },
+        { label: "Price/Litre", value: `KES ${sale.pricePerLitre.toLocaleString()}` },
+        { label: "Attendant", value: sale.attendant },
+        { label: "Customer", value: sale.customer },
+      ],
+      amountRows: [
+        { label: "Amount", value: sale.amount },
+        ...(sale.discount > 0 ? [{ label: "Discount", value: sale.discount, negative: true }] : []),
+        { label: "TOTAL", value: sale.netAmount, emphasis: true },
+      ],
+      paymentMethod: sale.paymentMethod,
+      paymentStatus: sale.paymentStatus,
+    });
+    const html = wrapPrintHtml({
+      docTitle: "SALE RECEIPT", docRef: sale.receiptNo,
+      docDate: new Date(sale.date).toLocaleDateString("en-GB"),
+      branding, bodyHtml,
+    });
+    const pdf = await htmlToPdfBuffer(html);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="receipt-${sale.receiptNo}.pdf"`);
+    res.send(pdf);
+  } catch (err) { next(err); }
 }
 
 // ── DELIVERIES ────────────────────────────────────────────────────────────────
@@ -391,6 +442,9 @@ async function approveReconciliation(req, res, next) {
   try {
     const rec = await prisma.fuelReconciliation.findUnique({ where: { id: req.params.id } });
     if (!rec) return res.status(404).json({ success: false, message: "Reconciliation not found" });
+    if (!await canAccessStation(req, rec.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
 
     const updated = await prisma.fuelReconciliation.update({
       where: { id: req.params.id },
@@ -483,6 +537,9 @@ async function updatePump(req, res, next) {
   try {
     const pump = await prisma.fuelPump.findUnique({ where: { id: req.params.id } });
     if (!pump) return res.status(404).json({ success: false, message: "Pump not found" });
+    if (!await canAccessStation(req, pump.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { pumpNumber, name, tankId, nozzles, status } = req.body;
     const updated = await prisma.fuelPump.update({
       where: { id: req.params.id },
@@ -578,7 +635,7 @@ async function getSummary(req, res, next) {
 
 module.exports = {
   listTanks, createTank, updateTank, deleteTankCore, recordDip,
-  listSales, createSale, updateSale, voidSaleCore,
+  listSales, createSale, updateSale, voidSaleCore, downloadSaleReceiptPdf,
   listDeliveries, createDelivery,
   listReconciliations, createReconciliation, approveReconciliation,
   listProducts, upsertProduct, deleteProductCore,

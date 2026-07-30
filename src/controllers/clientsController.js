@@ -1,6 +1,6 @@
 "use strict";
 const prisma = require("../config/prisma");
-const { resolveStation, stationScopeWhere } = require("../middleware/station");
+const { resolveStation, stationScopeWhere, canAccessStation } = require("../middleware/station");
 
 const ok  = (res, data, status = 200, meta) => res.status(status).json(meta ? { success: true, data, meta } : { success: true, data });
 const err = (res, msg, status = 500) => res.status(status).json({ success: false, error: msg });
@@ -33,6 +33,9 @@ async function createClient(req, res) {
 
 async function updateClient(req, res) {
   try {
+    const existing = await prisma.client.findUnique({ where: { id: req.params.id } });
+    if (!existing) return err(res, "Client not found", 404);
+    if (!await canAccessStation(req, existing.stationId)) return err(res, "Access denied", 403);
     const { name, phone, email, type, modules, notes, status, totalSpent, visits } = req.body;
     const data = {};
     if (name        !== undefined) data.name        = name;
@@ -81,6 +84,9 @@ async function createCoupon(req, res) {
 
 async function updateCoupon(req, res) {
   try {
+    const existing = await prisma.coupon.findUnique({ where: { id: req.params.id } });
+    if (!existing) return err(res, "Coupon not found", 404);
+    if (!await canAccessStation(req, existing.stationId)) return err(res, "Access denied", 403);
     const { code, module, discountType, discountValue, minSpend, maxUses, usedCount, validFrom, validTo, status } = req.body;
     const data = {};
     if (code          !== undefined) data.code          = code.toUpperCase();
@@ -100,6 +106,9 @@ async function updateCoupon(req, res) {
 
 async function deleteCoupon(req, res) {
   try {
+    const existing = await prisma.coupon.findUnique({ where: { id: req.params.id } });
+    if (!existing) return err(res, "Coupon not found", 404);
+    if (!await canAccessStation(req, existing.stationId)) return err(res, "Access denied", 403);
     await prisma.coupon.delete({ where: { id: req.params.id } });
     ok(res, { id: req.params.id });
   } catch (e) { err(res, e.message); }
@@ -152,6 +161,8 @@ async function createOrder(req, res) {
 async function updateOrder(req, res) {
   try {
     const existing = await prisma.clientOrder.findUnique({ where: { id: req.params.id } });
+    if (!existing) return err(res, "Order not found", 404);
+    if (!await canAccessStation(req, existing.stationId)) return err(res, "Access denied", 403);
     const { clientName, module, description, amount, paymentMethod, status, orderDate, notes } = req.body;
     const data = {};
     if (clientName    !== undefined) data.clientName    = clientName;

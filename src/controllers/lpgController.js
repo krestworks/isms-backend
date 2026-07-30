@@ -1,5 +1,6 @@
 const prisma = require("../config/prisma");
 const permissionService = require("../services/permissionService");
+const { canAccessStation } = require("../middleware/station");
 const financeSync = require("../services/financeSyncService");
 const inventorySync = require("../services/inventorySyncService");
 const { sendInvoiceEmail } = require("../services/emailService");
@@ -8,6 +9,7 @@ const { getBrandingForStation, wrapPrintHtml } = require("../utils/printDoc");
 const { htmlToPdfBuffer } = require("../services/pdfService");
 const { qrDataUrl } = require("../utils/qrCode");
 const { getModulePaymentDetails, invoiceFooterHtml } = require("../utils/paymentDetails");
+const { buildSaleReceiptHtml } = require("../utils/saleReceiptHtml");
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -100,6 +102,10 @@ exports.updateCylinder = async (req, res) => {
     const { id } = req.params;
     const { serialNo, size, weight, condition, status, buyingPrice, markedPrice, sellingPrice, supplier, lastRefillDate, location } = req.body;
     const existing = await prisma.lpgCylinder.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Cylinder not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const data = await prisma.lpgCylinder.update({
       where: { id },
       data: { serialNo, size, ...(weight != null && { weight: +weight }), condition, status,
@@ -225,6 +231,44 @@ async function voidSaleCore(saleId) {
 }
 exports.voidSaleCore = voidSaleCore;
 
+exports.downloadSaleReceiptPdf = async (req, res) => {
+  try {
+    const sale = await prisma.lpgSale.findUnique({ where: { id: req.params.id } });
+    if (!sale) return res.status(404).json({ success: false, message: "Sale not found" });
+    if (!await canAccessStation(req, sale.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
+    const branding = await getBrandingForStation(sale.stationId);
+    const bodyHtml = buildSaleReceiptHtml({
+      receiptNo: sale.receiptNo,
+      date: sale.date,
+      details: [
+        { label: "Cylinder Size", value: sale.cylinderSize },
+        { label: "Quantity", value: sale.quantity },
+        { label: "Unit Price", value: `KES ${sale.unitPrice.toLocaleString()}` },
+        { label: "Exchange Type", value: sale.exchangeType },
+        { label: "Attendant", value: sale.attendant },
+        { label: "Customer", value: sale.customer },
+      ],
+      amountRows: [
+        ...(sale.discount > 0 ? [{ label: "Discount", value: sale.discount, negative: true }] : []),
+        { label: "TOTAL", value: sale.totalAmount, emphasis: true },
+      ],
+      paymentMethod: sale.paymentMethod,
+      paymentStatus: sale.paymentStatus,
+    });
+    const html = wrapPrintHtml({
+      docTitle: "SALE RECEIPT", docRef: sale.receiptNo,
+      docDate: new Date(sale.date).toLocaleDateString("en-GB"),
+      branding, bodyHtml,
+    });
+    const pdf = await htmlToPdfBuffer(html);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="receipt-${sale.receiptNo}.pdf"`);
+    res.send(pdf);
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+};
+
 // ── Refills ───────────────────────────────────────────────────────────────────
 
 exports.listRefills = async (req, res) => {
@@ -260,6 +304,11 @@ exports.createRefill = async (req, res) => {
 
 exports.updateRefill = async (req, res) => {
   try {
+    const existing = await prisma.lpgRefill.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Refill not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, cylinderSize, quantity, costPerUnit, supplier, receivedBy, status, notes } = req.body;
     const qty = quantity != null ? +quantity : undefined; const cpu = costPerUnit != null ? +costPerUnit : undefined;
     const data = await prisma.lpgRefill.update({
@@ -303,6 +352,11 @@ exports.createSupplier = async (req, res) => {
 
 exports.updateSupplier = async (req, res) => {
   try {
+    const existing = await prisma.lpgSupplier.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Supplier not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { name, contactPerson, phone, email, address, cylinderTypes, paymentTerms, rating, status, totalOrders, lastOrderDate } = req.body;
     const data = await prisma.lpgSupplier.update({
       where: { id: req.params.id },
@@ -357,19 +411,74 @@ exports.createOrder = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
+// An order becomes a sale at the moment it's marked "delivered" — that's when
+// cylinders actually leave the station, so it's the point stock availability
+// is enforced (mirroring createSale's own check) and revenue is recognized.
 exports.updateOrder = async (req, res) => {
   try {
+    const existing = await prisma.lpgOrder.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Order not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, client, clientPhone, cylinderSize, quantity, unitPrice, orderStatus, paymentStatus, paymentMethod,
       processedBy, deliveredBy, deliveryAddress, deliveryDate, notes } = req.body;
     const qty = quantity != null ? +quantity : undefined; const price = unitPrice != null ? +unitPrice : undefined;
-    const data = await prisma.lpgOrder.update({
-      where: { id: req.params.id },
-      data: { ...(date && { date: toISO(date) }), client, clientPhone, cylinderSize,
-        ...(qty != null && { quantity: qty }), ...(price != null && { unitPrice: price }),
-        ...(qty != null && price != null && { totalAmount: qty * price }),
-        orderStatus, paymentStatus, paymentMethod, processedBy, deliveredBy, deliveryAddress,
-        ...(deliveryDate !== undefined && { deliveryDate: deliveryDate ? toISO(deliveryDate) : null }), notes }
+
+    const becomingDelivered = orderStatus === "delivered" && existing.orderStatus !== "delivered" && !existing.saleId;
+    if (becomingDelivered) {
+      const finalSize = cylinderSize ?? existing.cylinderSize;
+      const finalQty = qty ?? existing.quantity;
+      const availableCount = await prisma.lpgCylinder.count({ where: { stationId: existing.stationId, size: finalSize, status: "available" } });
+      if (availableCount < finalQty) {
+        return res.status(422).json({
+          success: false,
+          message: `Cannot mark as delivered: only ${availableCount} × ${finalSize} cylinder(s) available, ${finalQty} ordered.`,
+        });
+      }
+    }
+
+    const data = await prisma.$transaction(async (tx) => {
+      const updated = await tx.lpgOrder.update({
+        where: { id: req.params.id },
+        data: { ...(date && { date: toISO(date) }), client, clientPhone, cylinderSize,
+          ...(qty != null && { quantity: qty }), ...(price != null && { unitPrice: price }),
+          ...(qty != null && price != null && { totalAmount: qty * price }),
+          orderStatus, paymentStatus, paymentMethod, processedBy, deliveredBy, deliveryAddress,
+          ...(deliveryDate !== undefined && { deliveryDate: deliveryDate ? toISO(deliveryDate) : null }), notes }
+      });
+      if (!becomingDelivered) return updated;
+
+      const sale = await tx.lpgSale.create({
+        data: {
+          stationId: updated.stationId, date: updated.date, receiptNo: receiptNo(),
+          customer: updated.client, cylinderSize: updated.cylinderSize, quantity: updated.quantity,
+          unitPrice: updated.unitPrice, discount: 0, totalAmount: updated.totalAmount,
+          paymentMethod: updated.paymentMethod, paymentStatus: updated.paymentStatus,
+          attendant: updated.deliveredBy || updated.processedBy || null, exchangeType: "Exchange",
+        },
+      });
+      const toMark = await tx.lpgCylinder.findMany({
+        where: { stationId: updated.stationId, size: updated.cylinderSize, status: "available" },
+        select: { id: true }, take: updated.quantity, orderBy: { createdAt: "asc" },
+      });
+      await tx.lpgCylinder.updateMany({ where: { id: { in: toMark.map(c => c.id) } }, data: { status: "sold" } });
+
+      return tx.lpgOrder.update({ where: { id: updated.id }, data: { saleId: sale.id } });
     });
+
+    if (becomingDelivered) {
+      await syncCylinderSizeToInventory(data.stationId, data.cylinderSize);
+      if (data.paymentStatus === "paid") {
+        const sale = await prisma.lpgSale.findUnique({ where: { id: data.saleId } });
+        await financeSync.postRevenue({
+          stationId: data.stationId, module: "LPG", category: "LPG Sales",
+          description: `LPG order delivered — ${data.orderNo}`, amount: sale.totalAmount,
+          paymentMethod: sale.paymentMethod, reference: sale.receiptNo,
+        });
+      }
+    }
+
     res.json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
@@ -419,6 +528,11 @@ exports.createInvoice = async (req, res) => {
 
 exports.updateInvoice = async (req, res) => {
   try {
+    const existing = await prisma.lpgInvoice.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Invoice not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, dueDate, client, clientPhone, clientAddress, items, vatRate, discount, paymentStatus, paymentMethod, paidDate, type } = req.body;
     const updData = {
       ...(date && { date: toISO(date) }),
@@ -456,7 +570,6 @@ exports.emailInvoice = async (req, res) => {
 
     const invoiceHtml = buildInvoiceHtml({ ...inv, items: JSON.parse(inv.items || "[]") });
     const result = await sendInvoiceEmail({ to: email, name: name || inv.client, invoiceNo: inv.invoiceNo, invoiceHtml });
-    if (result.dev) return res.json({ success: true, message: `[DEV] Invoice email logged to console for ${email}`, dev: true });
     if (!result.sent) return res.status(500).json({ success: false, message: result.reason || "Failed to send email" });
     res.json({ success: true, message: `Invoice emailed to ${email}` });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }

@@ -1,6 +1,10 @@
 const prisma = require("../config/prisma");
 const permissionService = require("../services/permissionService");
+const { canAccessStation } = require("../middleware/station");
 const financeSync = require("../services/financeSyncService");
+const { getBrandingForStation, wrapPrintHtml } = require("../utils/printDoc");
+const { htmlToPdfBuffer } = require("../services/pdfService");
+const { buildSaleReceiptHtml } = require("../utils/saleReceiptHtml");
 
 async function resolveStation(req) {
   const hasSV = await permissionService.hasPermission(req.user.sub, "global", "stations.view");
@@ -65,6 +69,11 @@ exports.createSale = async (req, res) => {
 
 exports.updateSale = async (req, res) => {
   try {
+    const existing = await prisma.carwashSale.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Sale not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, vehicleReg, washPackage, attendant, paymentMethod, amount, status } = req.body;
     const data = await prisma.carwashSale.update({
       where: { id: req.params.id },
@@ -88,6 +97,40 @@ async function voidSaleCore(saleId) {
   return updated;
 }
 exports.voidSaleCore = voidSaleCore;
+
+exports.downloadSaleReceiptPdf = async (req, res) => {
+  try {
+    const sale = await prisma.carwashSale.findUnique({ where: { id: req.params.id } });
+    if (!sale) return res.status(404).json({ success: false, message: "Sale not found" });
+    if (!await canAccessStation(req, sale.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
+    const branding = await getBrandingForStation(sale.stationId);
+    const bodyHtml = buildSaleReceiptHtml({
+      receiptNo: sale.receiptNo,
+      date: sale.date,
+      details: [
+        { label: "Vehicle Reg", value: sale.vehicleReg },
+        { label: "Wash Package", value: sale.washPackage },
+        { label: "Attendant", value: sale.attendant },
+      ],
+      amountRows: [
+        { label: "TOTAL", value: sale.amount, emphasis: true },
+      ],
+      paymentMethod: sale.paymentMethod,
+      paymentStatus: sale.status,
+    });
+    const html = wrapPrintHtml({
+      docTitle: "SALE RECEIPT", docRef: sale.receiptNo,
+      docDate: new Date(sale.date).toLocaleDateString("en-GB"),
+      branding, bodyHtml,
+    });
+    const pdf = await htmlToPdfBuffer(html);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="receipt-${sale.receiptNo}.pdf"`);
+    res.send(pdf);
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+};
 
 // ── Bookings ──────────────────────────────────────────────────────────────────
 
@@ -121,6 +164,11 @@ exports.createBooking = async (req, res) => {
 
 exports.updateBooking = async (req, res) => {
   try {
+    const existing = await prisma.carwashBooking.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Booking not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, time, client, phone, vehicleReg, washPackage, status } = req.body;
     const data = await prisma.carwashBooking.update({
       where: { id: req.params.id },
@@ -132,6 +180,11 @@ exports.updateBooking = async (req, res) => {
 
 exports.deleteBooking = async (req, res) => {
   try {
+    const existing = await prisma.carwashBooking.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Booking not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     await prisma.carwashBooking.delete({ where: { id: req.params.id } });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
@@ -167,6 +220,11 @@ exports.createStaff = async (req, res) => {
 
 exports.updateStaff = async (req, res) => {
   try {
+    const existing = await prisma.carwashStaff.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Staff not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { name, phone, role, shift, rating, washesCompleted, status } = req.body;
     const data = await prisma.carwashStaff.update({
       where: { id: req.params.id },
@@ -181,6 +239,11 @@ exports.updateStaff = async (req, res) => {
 
 exports.deleteStaff = async (req, res) => {
   try {
+    const existing = await prisma.carwashStaff.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Staff not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     await prisma.carwashStaff.delete({ where: { id: req.params.id } });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
@@ -220,6 +283,11 @@ exports.createQueue = async (req, res) => {
 
 exports.updateQueue = async (req, res) => {
   try {
+    const existing = await prisma.carwashQueue.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Queue entry not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, vehicleReg, vehicleType, washPackage, assignedTo, amount, status } = req.body;
     const data = await prisma.carwashQueue.update({
       where: { id: req.params.id },
@@ -232,6 +300,11 @@ exports.updateQueue = async (req, res) => {
 
 exports.deleteQueue = async (req, res) => {
   try {
+    const existing = await prisma.carwashQueue.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Queue entry not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     await prisma.carwashQueue.delete({ where: { id: req.params.id } });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
@@ -267,6 +340,11 @@ exports.createPackage = async (req, res) => {
 
 exports.updatePackage = async (req, res) => {
   try {
+    const existing = await prisma.carwashPackage.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Package not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { name, description, duration, price, vehicleTypes, status } = req.body;
     const data = await prisma.carwashPackage.update({
       where: { id: req.params.id },
@@ -279,6 +357,11 @@ exports.updatePackage = async (req, res) => {
 
 exports.deletePackage = async (req, res) => {
   try {
+    const existing = await prisma.carwashPackage.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Package not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     await prisma.carwashPackage.delete({ where: { id: req.params.id } });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }

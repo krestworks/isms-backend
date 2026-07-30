@@ -2,10 +2,11 @@
 const { Router } = require("express");
 const { authenticate } = require("../middleware/auth");
 const { requirePermission } = require("../middleware/authorize");
+const { requireModuleEnabled } = require("../middleware/moduleGate");
 const { requestAction } = require("../controllers/approvalsController");
 const {
   listTanks, createTank, updateTank, recordDip,
-  listSales, createSale, updateSale,
+  listSales, createSale, updateSale, downloadSaleReceiptPdf,
   listDeliveries, createDelivery,
   listReconciliations, createReconciliation, approveReconciliation,
   listProducts, upsertProduct,
@@ -15,6 +16,7 @@ const {
 
 const router = Router();
 router.use(authenticate);
+router.use(requireModuleEnabled("fuel"));
 
 // ── Summary ───────────────────────────────────────────────────────────────────
 router.get("/summary",                requirePermission("fuel.sales.view"), getSummary);
@@ -32,6 +34,7 @@ router.get(   "/sales",           requirePermission("fuel.sales.view"),    listS
 router.post(  "/sales",           requirePermission("fuel.sales.record"),  createSale);
 router.put(   "/sales/:id",       requirePermission("fuel.sales.record"),  updateSale);
 router.delete("/sales/:id",       requirePermission("fuel.sales.void"),    requestAction("FuelSale"));
+router.get(   "/sales/:id/receipt.pdf", requirePermission("fuel.sales.view"), downloadSaleReceiptPdf);
 
 // ── Deliveries ────────────────────────────────────────────────────────────────
 router.get(   "/deliveries",      requirePermission("fuel.deliveries.view"),   listDeliveries);

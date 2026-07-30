@@ -8,6 +8,15 @@
  * that role.
  */
 
+jest.mock("../src/services/emailService", () => ({
+  sendInviteEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendPasswordResetEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendPayslipEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendInvoiceEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendEmailVerificationEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendLoginOtpEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+}));
+
 const { app, request, resetTestDb } = require("./helpers");
 
 let adminToken;
@@ -168,7 +177,7 @@ describe("Auto invoices", () => {
     expect(res.status).toBe(403);
   });
 
-  test("Manager emails the invoice (dev mode logs, does not error)", async () => {
+  test("Manager emails the invoice", async () => {
     const res = await api(managerToken).post(`/api/v1/auto/invoices/${invoiceId}/email`).send({ email: "client@example.com" });
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);

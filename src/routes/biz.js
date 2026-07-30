@@ -2,6 +2,7 @@
 const { Router } = require("express");
 const { authenticate }       = require("../middleware/auth");
 const { requirePermission }  = require("../middleware/authorize");
+const { requireModuleEnabled } = require("../middleware/moduleGate");
 const { requestAction } = require("../controllers/approvalsController");
 const c = require("../controllers/bizController");
 
@@ -11,6 +12,7 @@ const router = Router();
 router.post("/payments/ipn", c.handleIPN);
 
 router.use(authenticate);
+router.use(requireModuleEnabled("pos"));
 
 // ── Businesses (sub-business setup) ──────────────────────────────────────────
 router.get   ("/businesses",        requirePermission("business.setup.manage"), c.listBusinesses);

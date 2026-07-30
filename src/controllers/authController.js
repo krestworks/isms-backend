@@ -327,15 +327,17 @@ async function login(req, res, next) {
       // Login OTP is delivered by email only (not SMS) — keeps it out of view on a
       // shared POS screen and off the phone's lock-screen notification banner.
       const emailResult = await sendLoginOtpEmail(user.email, user.name, otp);
+      if (!emailResult.sent) {
+        console.error(`[AUTH] Login OTP email failed for ${user.email}: ${emailResult.reason}`);
+      }
 
       return res.json({
         success: true,
         requiresOtp: true,
-        message: "Enter the code sent to your registered email to finish logging in.",
-        data: {
-          otpChallenge: challenge,
-          ...(config.otpDevDisplay ? { dev_otp: otp, dev_email: emailResult } : {}),
-        },
+        message: emailResult.sent
+          ? "Enter the code sent to your registered email to finish logging in."
+          : "We couldn't send the verification email right now. Please try again shortly or contact your administrator.",
+        data: { otpChallenge: challenge },
       });
     }
 
@@ -631,6 +633,39 @@ async function changePassword(req, res, next) {
   }
 }
 
+// ── Re-authentication (confirm current password before a sensitive action) ────
+// Generic re-auth step for UI flows that need proof-of-presence beyond "you
+// have a valid session" — e.g. activating/suspending/deactivating a business
+// account. Doesn't mutate anything itself; callers gate their own action on
+// a 200 here. Rate-limited by the same login lockout counters would be
+// overkill for this — it's a confirm step behind an already-authenticated
+// session, not a fresh credential guess — but failures are still audited.
+async function verifyCurrentPassword(req, res, next) {
+  try {
+    const { password } = req.body;
+    if (!password) return res.status(422).json({ success: false, message: "password is required" });
+
+    const user = await prisma.user.findUnique({ where: { id: req.user.sub } });
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+
+    const match = await bcrypt.compare(password, user.password);
+    if (!match) {
+      await writeAudit(user.id, "auth.password.verify.failed", "reauth", "Incorrect password on re-auth confirmation", req);
+      // 403, not 401 — the caller's access token/session is perfectly valid
+      // here (this is a re-auth confirmation gate, not a login attempt), so
+      // this must not trip the frontend's generic "401 on an authenticated
+      // request means the session is dead" handling in api.ts, which would
+      // otherwise force a full logout on a simple mistyped password (same
+      // class of bug already fixed for verifyPin — see project_auth_module.md).
+      return res.status(403).json({ success: false, message: "Incorrect password", code: "INCORRECT_PASSWORD" });
+    }
+
+    res.json({ success: true, message: "Password verified" });
+  } catch (err) {
+    next(err);
+  }
+}
+
 // ── OTP Password Reset ────────────────────────────────────────────────────────
 // Spec §20.1: 6-digit OTP, 10-minute expiry, single-use, sent via Africa's Talking SMS.
 
@@ -650,19 +685,10 @@ async function requestPasswordReset(req, res, next) {
 
       await writeAudit(user.id, "auth.password.reset.request", email, "Password reset OTP requested", req);
 
-      const smsResult = await sendSMS(
+      await sendSMS(
         user.phone,
         `Your ISMS password reset code is: ${otp}. It expires in 10 minutes. Do not share it.`,
       );
-
-      if (config.otpDevDisplay) {
-        return res.json({
-          success: true,
-          message: "Password reset OTP sent",
-          dev_otp: otp,
-          dev_sms: smsResult,
-        });
-      }
     }
 
     // Same response whether the email exists or not — prevents enumeration
@@ -865,11 +891,10 @@ async function resendEmailVerification(req, res, next) {
         data: { emailVerifyToken: hashResetToken(rawToken), emailVerifyTokenExpiry: new Date(Date.now() + 48 * 60 * 60 * 1000) },
       });
       const emailResult = await sendEmailVerificationEmail(user.email, user.name, rawToken);
-      await writeAudit(user.id, "auth.email.verify.resent", user.email, "Verification email resent", req);
-
-      if (config.isDev) {
-        return res.json({ success: true, message: "Verification email sent", dev_email: emailResult });
+      if (!emailResult.sent) {
+        console.error(`[AUTH] Verification email failed for ${user.email}: ${emailResult.reason}`);
       }
+      await writeAudit(user.id, "auth.email.verify.resent", user.email, "Verification email resent", req);
     }
 
     // Same response whether the account exists, or is already verified — avoids enumeration
@@ -930,7 +955,12 @@ async function verifyPin(req, res, next) {
     const match = await bcrypt.compare(pin, user.pinHash);
     if (!match) {
       await writeAudit(user.id, "auth.pin.failed", "pin", "Incorrect quick-unlock PIN attempt", req);
-      return res.status(401).json({ success: false, message: "Incorrect PIN" });
+      // 403, not 401 — the caller's access token is perfectly valid here (this
+      // is a PIN-lock UI gate, not a re-authentication), so this must not go
+      // through the frontend's generic "401 on an authenticated request means
+      // the session is dead" handling in api.ts, which would otherwise force
+      // a full logout on a simple lock-screen mistype.
+      return res.status(403).json({ success: false, message: "Incorrect PIN", code: "INCORRECT_PIN" });
     }
 
     res.json({ success: true, message: "Unlocked" });
@@ -1015,6 +1045,25 @@ async function listAllSessions(req, res, next) {
   } catch (err) { next(err); }
 }
 
+// ── GET /auth/session/check — cheap read-only poll ────────────────────────────
+// Access tokens are self-contained JWTs valid for their full 15-minute life
+// regardless of what happens to the underlying refresh-token session — so a
+// revoked/force-logged-out device would otherwise keep working normally until
+// its access token happens to expire and it happens to hit a 401. The frontend
+// polls this on a short interval so a revoke takes effect within seconds
+// instead of up to 15 minutes. Deliberately does NOT rotate anything — just a
+// read, so it's safe to call frequently.
+async function checkSession(req, res) {
+  const rawToken = req.cookies?.refresh_token;
+  if (!rawToken) return res.status(401).json({ success: false, message: "No active session" });
+
+  const record = await prisma.refreshToken.findUnique({ where: { tokenHash: hashToken(rawToken) } });
+  if (!record || record.revoked || record.expiresAt < new Date()) {
+    return res.status(401).json({ success: false, message: "Session has been revoked", code: "SESSION_REVOKED" });
+  }
+  res.json({ success: true });
+}
+
 async function revokeSession(req, res, next) {
   try {
     const { id } = req.params;
@@ -1047,6 +1096,7 @@ module.exports = {
   updateMyAccount,
   updateProfile,
   changePassword,
+  verifyCurrentPassword,
   requestPasswordReset,
   confirmPasswordReset,
   switchRole,
@@ -1060,4 +1110,5 @@ module.exports = {
   listSessions,
   listAllSessions,
   revokeSession,
+  checkSession,
 };

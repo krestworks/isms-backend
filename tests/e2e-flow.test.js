@@ -16,6 +16,8 @@
  */
 
 const { app, request, resetTestDb } = require("./helpers");
+const { PrismaClient } = require("@prisma/client");
+const prisma = new PrismaClient();
 
 let superAdminToken;
 let accountId;
@@ -35,14 +37,11 @@ let managerInviteToken;
 let attendantInviteToken;
 const RUN_ID = Date.now(); // makes names unique across repeated test runs
 
-function extract(link) {
-  // Parses dev_invite_link → token
-  return link.split("token=")[1];
-}
-
 beforeAll(async () => {
   await resetTestDb();
 }, 120_000);
+
+afterAll(async () => { await prisma.$disconnect(); });
 
 describe("Full system e2e flow", () => {
 
@@ -76,10 +75,11 @@ describe("Full system e2e flow", () => {
     expect(res.status).toBe(201);
     accountId = res.body.data.account.id;
     expect(res.body.data.adminUser.status).toBe("Pending");
-    expect(res.body.dev_invite_link).toBeDefined();
 
-    // Store the invite token for step 3
-    adminInviteToken = extract(res.body.dev_invite_link);
+    // Store the invite token for step 3 (inviteToken is stored raw in the DB)
+    const created = await prisma.user.findUnique({ where: { email: newAdminEmail } });
+    adminInviteToken = created.inviteToken;
+    expect(adminInviteToken).toBeDefined();
   });
 
   // ── Step 3: New Admin activates account ─────────────────────────────────
@@ -119,6 +119,18 @@ describe("Full system e2e flow", () => {
 
     expect(res.status).toBe(201);
     stationId = res.body.data.id;
+
+    // A new station now defaults to HR-only (see requireModuleEnabled
+    // middleware / project_hr_module.md "Module activation gating") — the
+    // Admin has to explicitly turn on the modules this flow exercises next,
+    // same as they would in the real app's HR Setup → Station Modules screen.
+    for (const mod of ["fuel", "pos"]) {
+      const modRes = await request(app)
+        .put(`/api/v1/stations/${stationId}/modules/${mod}`)
+        .set("Authorization", `Bearer ${newAdminToken}`)
+        .send({ isEnabled: true });
+      expect(modRes.status).toBe(200);
+    }
   });
 
   // ── Step 5: Admin enables a mart sub-business ────────────────────────────
@@ -153,7 +165,9 @@ describe("Full system e2e flow", () => {
 
     expect(res.status).toBe(201);
     expect(res.body.data.status).toBe("Pending");
-    managerInviteToken = extract(res.body.dev_invite_link);
+    const created = await prisma.user.findUnique({ where: { email: managerEmail } });
+    managerInviteToken = created.inviteToken;
+    expect(managerInviteToken).toBeDefined();
   });
 
   // ── Step 7: Manager activates and logs in ───────────────────────────────
@@ -234,7 +248,9 @@ describe("Full system e2e flow", () => {
       });
 
     expect(res.status).toBe(201);
-    attendantInviteToken = extract(res.body.dev_invite_link);
+    const created = await prisma.user.findUnique({ where: { email: attendantEmail } });
+    attendantInviteToken = created.inviteToken;
+    expect(attendantInviteToken).toBeDefined();
   });
 
   // ── Step 11: Attendant activates and logs in ─────────────────────────────

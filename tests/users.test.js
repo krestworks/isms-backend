@@ -4,6 +4,15 @@
  * and permission boundary checks (Admin vs Manager).
  */
 
+jest.mock("../src/services/emailService", () => ({
+  sendInviteEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendPasswordResetEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendPayslipEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendInvoiceEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendEmailVerificationEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendLoginOtpEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+}));
+
 const { app, request } = require("./helpers");
 
 let adminToken;
@@ -100,7 +109,7 @@ describe("POST /api/v1/users", () => {
 
     expect(res.status).toBe(201);
     expect(res.body.data.status).toBe("Pending");
-    expect(res.body.dev_invite_link).toMatch(/\/activate\?token=/);
+    expect(res.body.emailSent).toBe(true);
   });
 
   test("Admin creates user without password also triggers invite", async () => {
@@ -115,7 +124,7 @@ describe("POST /api/v1/users", () => {
 
     expect(res.status).toBe(201);
     expect(res.body.data.status).toBe("Pending");
-    expect(res.body.dev_invite_link).toBeDefined();
+    expect(res.body.emailSent).toBe(true);
   });
 
   test("returns 409 for duplicate email", async () => {
@@ -285,7 +294,7 @@ describe("POST /api/v1/users/:id/resend-invite", () => {
       .set("Authorization", `Bearer ${adminToken}`);
 
     expect(res.status).toBe(200);
-    expect(res.body.dev_invite_link).toMatch(/\/activate\?token=/);
+    expect(res.body.emailSent).toBe(true);
   });
 
   test("returns 400 when user is already active", async () => {

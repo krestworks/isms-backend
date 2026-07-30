@@ -89,21 +89,19 @@ describe("bcrypt password hashing", () => {
   });
 });
 
-// ── Email service — dev mode ──────────────────────────────────────────────────
+// ── Email service — SMTP not configured ───────────────────────────────────────
 
-describe("emailService — dev mode (no SMTP)", () => {
-  test("sendInviteEmail returns { sent: false, dev: true, link } in dev mode", async () => {
+describe("emailService — SMTP not configured", () => {
+  test("sendInviteEmail returns { sent: false, reason: smtp_not_configured }", async () => {
     const result = await sendInviteEmail("test@example.com", "Test User", "abc123token", "Admin");
     expect(result.sent).toBe(false);
-    expect(result.dev).toBe(true);
-    expect(result.link).toMatch(/\/activate\?token=abc123token/);
+    expect(result.reason).toBe("smtp_not_configured");
   });
 
-  test("sendPasswordResetEmail returns { dev: true, otp } in dev mode", async () => {
+  test("sendPasswordResetEmail returns { sent: false, reason: smtp_not_configured }", async () => {
     const result = await sendPasswordResetEmail("test@example.com", "Test User", "123456");
     expect(result.sent).toBe(false);
-    expect(result.dev).toBe(true);
-    expect(result.otp).toBe("123456");
+    expect(result.reason).toBe("smtp_not_configured");
   });
 });
 

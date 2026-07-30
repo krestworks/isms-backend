@@ -4,6 +4,7 @@
 // Each function scopes itself to the caller's own Employee record via userId.
 const prisma = require("../config/prisma");
 const { calcWorkingDays, cancelLeaveRequestCore, adjustLeaveRequestCore } = require("./hrLeavesController");
+const { getAccruedBalance } = require("../services/leaveAccrualService");
 const { buildPayslipBodyHtml } = require("./hrPayrollController");
 const { getBrandingForStation, wrapPrintHtml } = require("../utils/printDoc");
 const { htmlToPdfBuffer } = require("../services/pdfService");
@@ -231,10 +232,7 @@ async function submitLeave(req, res, next) {
     if (days === 0) return res.status(422).json({ success: false, message: "The selected date range contains no working days" });
 
     const year = start.getFullYear();
-    const balance = await prisma.leaveBalance.findUnique({
-      where: { employeeId_leaveTypeId_year: { employeeId: emp.id, leaveTypeId, year } },
-    });
-    if (!balance) return res.status(409).json({ success: false, message: `No ${leaveType.name} balance found for ${year}. Contact HR to allocate leave.` });
+    const balance = await getAccruedBalance(emp, leaveType, year);
 
     const available = balance.total - balance.used - balance.pending;
     if (days > available) {

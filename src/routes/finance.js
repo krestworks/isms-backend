@@ -2,11 +2,13 @@
 const { Router } = require("express");
 const { authenticate } = require("../middleware/auth");
 const { requirePermission } = require("../middleware/authorize");
+const { requireModuleEnabled } = require("../middleware/moduleGate");
 const { requestAction } = require("../controllers/approvalsController");
 const c = require("../controllers/financeController");
 
 const router = Router();
 router.use(authenticate);
+router.use(requireModuleEnabled("finance"));
 
 // Revenue
 router.get("/revenue",        requirePermission("finance.reports.view"),   c.listRevenue);

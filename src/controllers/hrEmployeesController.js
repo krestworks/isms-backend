@@ -4,6 +4,9 @@ const bcrypt = require("bcryptjs");
 const prisma = require("../config/prisma");
 const { config } = require("../config/env");
 const { resolveStation, canAccessStation, getAccountStationIds, stationScopeWhere } = require("../middleware/station");
+const { sendInviteEmail } = require("../services/emailService");
+const { sendSMS } = require("../services/smsService");
+const { ensureBalance } = require("../services/leaveAccrualService");
 
 const INVITE_TTL_MS = 48 * 60 * 60 * 1000;
 const generateInviteToken = () => crypto.randomBytes(32).toString("hex");
@@ -175,6 +178,7 @@ async function createEmployee(req, res, next) {
     }
 
     let resolvedUserId = userId || null;
+    let inviteEmailResult = null;
 
     if (resolvedUserId) {
       // Mode A: Link to an existing system user
@@ -219,6 +223,17 @@ async function createEmployee(req, res, next) {
         await prisma.userRole.create({ data: { userId: newUser.id, roleId: empRole.id, stationId: "global" } });
       }
       resolvedUserId = newUser.id;
+
+      // Send the activation invite — previously this only echoed a dev link and
+      // never actually emailed the new employee anything.
+      inviteEmailResult = await sendInviteEmail(email, name, inviteToken, "Employee");
+      if (phone) {
+        const link = `${config.frontendUrl}/activate?token=${inviteToken}`;
+        sendSMS(phone, `You've been added to ISMS as Employee. Activate your account: ${link}`).catch(() => {});
+      }
+      if (!inviteEmailResult.sent) {
+        console.error(`[HR] Onboarding invite email failed for ${email}: ${inviteEmailResult.reason}`);
+      }
     }
     // Mode C: No userId, no email — HR-only record. userId stays null, name stored in Employee.name.
 
@@ -252,32 +267,28 @@ async function createEmployee(req, res, next) {
       include: EMPLOYEE_INCLUDE,
     });
 
-    // Seed leave balances from active leave types for this station
+    // Seed leave balances from active leave types for this station. "annual"
+    // types get the full daysAllowed immediately; "monthly" accrual types are
+    // pro-rated from the employee's start date instead of front-loaded — see
+    // leaveAccrualService.ensureBalance (same logic used when a balance is
+    // created lazily later, kept in sync here to avoid a second code path).
     const leaveTypes = await prisma.leaveType.findMany({
       where: { isActive: true, OR: [{ stationId }, { stationId: "global" }] },
     });
     const year = new Date().getFullYear();
     for (const lt of leaveTypes) {
-      await prisma.leaveBalance.create({
-        data: { employeeId: employee.id, leaveTypeId: lt.id, year, total: lt.daysAllowed },
-      });
+      await ensureBalance(employee, lt, year);
     }
 
     const summary = await buildEmployeeSummary(employee);
 
-    // For Mode B (email-based): return invite link so admin can share it
-    const pendingUser = resolvedUserId
-      ? await prisma.user.findUnique({ where: { id: resolvedUserId }, select: { status: true, inviteToken: true } })
-      : null;
-    const devInviteLink = (config.isDev && pendingUser?.inviteToken)
-      ? `${config.frontendUrl}/activate?token=${pendingUser.inviteToken}`
-      : undefined;
-
     res.status(201).json({
       success: true,
-      message: "Employee onboarded successfully",
+      message: (inviteEmailResult && !inviteEmailResult.sent)
+        ? `Employee onboarded, but the activation invite email failed to send (${inviteEmailResult.reason}). Use "Resend Invite" once the issue is fixed.`
+        : "Employee onboarded successfully",
       data: summary,
-      ...(devInviteLink ? { dev_invite_link: devInviteLink } : {}),
+      ...(inviteEmailResult ? { emailSent: inviteEmailResult.sent } : {}),
     });
   } catch (err) {
     next(err);

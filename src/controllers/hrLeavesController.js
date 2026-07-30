@@ -2,6 +2,30 @@
 const prisma = require("../config/prisma");
 const { resolveStation, canAccessStation, stationScopeWhere } = require("../middleware/station");
 const { notify } = require("../services/notificationService");
+const { getAccruedBalance } = require("../services/leaveAccrualService");
+
+// Default weekly non-working pattern when a station hasn't configured one —
+// Sunday(0) + Saturday(6) off, matching the previous hardcoded behavior so
+// existing stations see no change until they explicitly configure it via
+// PUT /settings/config/workdays (Settings → HR Setup → Non-working days).
+const DEFAULT_NON_WORKING_DAYS = [0, 6];
+
+/** Per-station configurable non-working weekdays (0=Sun..6=Sat), stored via the
+ * generic StationConfig "workdays" section (same mechanism as business/receipt
+ * config) so a station like a 7-day fuel station can mark Saturday as a working
+ * day, or a different station can go Sun+Mon off for shift-swap reasons. */
+async function getNonWorkingDaysSet(stationId) {
+  try {
+    const row = await prisma.stationConfig.findUnique({
+      where: { stationId_section: { stationId, section: "workdays" } },
+    });
+    if (row) {
+      const parsed = JSON.parse(row.data);
+      if (Array.isArray(parsed.nonWorkingDays)) return new Set(parsed.nonWorkingDays);
+    }
+  } catch { /* fall through to default */ }
+  return new Set(DEFAULT_NON_WORKING_DAYS);
+}
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -49,33 +73,31 @@ async function buildHolidaySet(leaveType, stationId, start, end) {
   return holidaySet;
 }
 
-function isWeekendUTC(date) {
-  const dow = date.getUTCDay();
-  return dow === 0 || dow === 6;
-}
-
 /**
  * True if `date` counts as a leave day under this leave type's policy — i.e.
- * it is NOT an excluded weekend or excluded public holiday. Used both to
- * count how many days a request deducts from the balance and to decide
+ * it is NOT an excluded non-working day or excluded public holiday. Used both
+ * to count how many days a request deducts from the balance and to decide
  * which days get marked OnLeave in attendance, so the two always agree.
  */
-function isCountedLeaveDay(date, leaveType, holidaySet) {
-  if (leaveType.excludeWeekends && isWeekendUTC(date)) return false;
+function isCountedLeaveDay(date, leaveType, holidaySet, nonWorkingDaysSet) {
+  if (leaveType.excludeWeekends && nonWorkingDaysSet.has(date.getUTCDay())) return false;
   if (holidaySet.has(date.toISOString().split("T")[0])) return false;
   return true;
 }
 
 /** Count working days between two dates (inclusive), respecting leave type policy */
 async function calcWorkingDays(leaveType, start, end, stationId, isHalfDay) {
-  const holidaySet = await buildHolidaySet(leaveType, stationId, start, end);
+  const [holidaySet, nonWorkingDaysSet] = await Promise.all([
+    buildHolidaySet(leaveType, stationId, start, end),
+    getNonWorkingDaysSet(stationId),
+  ]);
 
-  if (isHalfDay) return isCountedLeaveDay(start, leaveType, holidaySet) ? 0.5 : 0;
+  if (isHalfDay) return isCountedLeaveDay(start, leaveType, holidaySet, nonWorkingDaysSet) ? 0.5 : 0;
 
   let days = 0;
   const cursor = new Date(start);
   while (cursor <= end) {
-    if (isCountedLeaveDay(cursor, leaveType, holidaySet)) days++;
+    if (isCountedLeaveDay(cursor, leaveType, holidaySet, nonWorkingDaysSet)) days++;
     cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
   return days;
@@ -223,6 +245,19 @@ async function getLeaveBalances(req, res, next) {
 
     if (!isManager && callerEmployee?.id !== scopedEmployeeId) return res.status(403).json({ success: false, message: "Access denied" });
     if (!await canAccessStation(req, emp.stationId)) return res.status(403).json({ success: false, message: "Access denied" });
+
+    // For the current year, make sure every active leave type applicable to
+    // this employee's station has a balance row (auto-creating on demand) and
+    // is topped up if it's a "monthly" accrual type — so an employee sees a
+    // real, current balance without HR having to manually allocate first.
+    if (year === new Date().getFullYear()) {
+      const applicableTypes = await prisma.leaveType.findMany({
+        where: { isActive: true, OR: [{ stationId: emp.stationId }, { stationId: "global" }] },
+      });
+      for (const lt of applicableTypes) {
+        await getAccruedBalance(emp, lt, year);
+      }
+    }
 
     const balances = await prisma.leaveBalance.findMany({
       where: { employeeId: scopedEmployeeId, year },
@@ -373,10 +408,9 @@ async function submitLeaveRequest(req, res, next) {
     }
 
     const year = start.getFullYear();
-    const balance = await prisma.leaveBalance.findUnique({
-      where: { employeeId_leaveTypeId_year: { employeeId: targetEmployee.id, leaveTypeId, year } },
-    });
-    if (!balance) return res.status(409).json({ success: false, message: `No ${leaveType.name} balance found for ${year}` });
+    // Creates the year's balance on demand and tops up "monthly" accrual types
+    // for whole months elapsed — see leaveAccrualService.
+    const balance = await getAccruedBalance(targetEmployee, leaveType, year);
 
     const available = balance.total - balance.used - balance.pending;
     if (days > available) {
@@ -477,10 +511,11 @@ async function approveLeaveRequest(req, res, next) {
     // excludes, so attendance and balance always agree on which days counted.
     if (action === "approve") {
       const holidaySet = await buildHolidaySet(request.leaveType, request.employee.stationId, request.startDate, request.endDate);
+      const nonWorkingDaysSet = await getNonWorkingDaysSet(request.employee.stationId);
       const records = [];
       const cursor = new Date(request.startDate);
       while (cursor <= request.endDate) {
-        if (request.isHalfDay || isCountedLeaveDay(cursor, request.leaveType, holidaySet)) {
+        if (request.isHalfDay || isCountedLeaveDay(cursor, request.leaveType, holidaySet, nonWorkingDaysSet)) {
           const dayDate = new Date(cursor); dayDate.setUTCHours(0, 0, 0, 0);
           records.push({ employeeId: request.employeeId, date: dayDate });
         }
@@ -652,10 +687,11 @@ async function adjustLeaveRequestCore(id, { returnDate, note }) {
       }).catch(() => {});
     } else if (newEnd > oldEnd) {
       const holidaySet = await buildHolidaySet(request.leaveType, request.employee.stationId, oldEnd, newEnd);
+      const nonWorkingDaysSet = await getNonWorkingDaysSet(request.employee.stationId);
       const cursor = new Date(oldEnd); cursor.setUTCDate(cursor.getUTCDate() + 1);
       const records = [];
       while (cursor <= newEnd) {
-        if (request.isHalfDay || isCountedLeaveDay(cursor, request.leaveType, holidaySet)) {
+        if (request.isHalfDay || isCountedLeaveDay(cursor, request.leaveType, holidaySet, nonWorkingDaysSet)) {
           const d = new Date(cursor); d.setUTCHours(0, 0, 0, 0);
           records.push({ employeeId: request.employeeId, date: d });
         }

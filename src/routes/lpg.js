@@ -2,10 +2,12 @@ const express = require("express");
 const router = express.Router();
 const { authenticate } = require("../middleware/auth");
 const { requirePermission } = require("../middleware/authorize");
+const { requireModuleEnabled } = require("../middleware/moduleGate");
 const { requestAction } = require("../controllers/approvalsController");
 const ctrl = require("../controllers/lpgController");
 
 router.use(authenticate);
+router.use(requireModuleEnabled("lpg"));
 
 // Summary
 router.get("/summary", requirePermission("lpg.sales.view"), ctrl.getSummary);
@@ -20,6 +22,7 @@ router.delete("/cylinders/:id", requirePermission("lpg.cylinders.manage"), reque
 router.get("/sales",          requirePermission("lpg.sales.view"),        ctrl.listSales);
 router.post("/sales",         requirePermission("lpg.sales.record"),       ctrl.createSale);
 router.delete("/sales/:id",   requirePermission("lpg.sales.void"),         requestAction("LpgSale"));
+router.get("/sales/:id/receipt.pdf", requirePermission("lpg.sales.view"),  ctrl.downloadSaleReceiptPdf);
 
 // Refills
 router.get("/refills",        requirePermission("lpg.sales.view"),        ctrl.listRefills);

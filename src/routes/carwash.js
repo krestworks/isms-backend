@@ -2,16 +2,19 @@
 const { Router } = require("express");
 const { authenticate } = require("../middleware/auth");
 const { requirePermission } = require("../middleware/authorize");
+const { requireModuleEnabled } = require("../middleware/moduleGate");
 const { requestAction } = require("../controllers/approvalsController");
 const c = require("../controllers/carwashController");
 
 const router = Router();
 router.use(authenticate);
+router.use(requireModuleEnabled("carwash"));
 
 router.get("/sales",       requirePermission("carwash.sales.view"),   c.listSales);
 router.post("/sales",      requirePermission("carwash.sales.record"), c.createSale);
 router.put("/sales/:id",   requirePermission("carwash.sales.record"), c.updateSale);
 router.delete("/sales/:id",requirePermission("carwash.sales.void"),   requestAction("CarwashSale"));
+router.get("/sales/:id/receipt.pdf", requirePermission("carwash.sales.view"), c.downloadSaleReceiptPdf);
 
 router.get("/bookings",       requirePermission("carwash.bookings.view"),   c.listBookings);
 router.post("/bookings",      requirePermission("carwash.bookings.create"), c.createBooking);

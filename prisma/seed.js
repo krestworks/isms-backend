@@ -587,7 +587,12 @@ async function main() {
     }
   }
 
-  // 5c. Seed default StationModules for existing stations (HR always enabled)
+  // 5c. Seed default StationModules for existing stations. This is the base
+  // seed used by every backend test file's resetTestDb() and represents an
+  // already-operational demo station, so every module is enabled — unlike a
+  // genuinely new station created later (see stationsController.js /
+  // hrSetupController.js), which still defaults to HR-only until an Admin
+  // explicitly turns modules on via HR Setup → Station Modules.
   const ALL_MODULES = ["hr", "fuel", "lpg", "water", "carwash", "auto", "pos", "finance", "compliance"];
   const stations = await prisma.station.findMany();
   for (const s of stations) {
@@ -595,11 +600,11 @@ async function main() {
       await prisma.stationModule.upsert({
         where: { stationId_module: { stationId: s.id, module: mod } },
         update: {},
-        create: { stationId: s.id, module: mod, isEnabled: mod === "hr" },
+        create: { stationId: s.id, module: mod, isEnabled: true },
       });
     }
   }
-  console.log(`\nStation modules seeded (HR enabled by default for ${stations.length} station(s))`);
+  console.log(`\nStation modules seeded (all enabled for ${stations.length} station(s))`);
 
   console.log("\nSeed complete. Default credentials:");
   console.log("  SuperAdmin: superadmin@isms.co.ke / SuperAdmin@1234 (activeRole: SuperAdmin)");

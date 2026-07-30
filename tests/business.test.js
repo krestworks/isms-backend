@@ -128,6 +128,77 @@ describe("Biz products — Manager can manage", () => {
   });
 });
 
+// ── Barcode scanner lookup (POS + stock-taking share this endpoint) ─────────
+// USB/Bluetooth barcode scanners emulate a keyboard — they "type" the code
+// then an Enter keystroke — so POSTab.tsx's scan input just calls this lookup
+// on Enter. No physical scanner needed to test the actual behavior: typing
+// the code and hitting Enter IS the scan, as far as the browser is concerned.
+
+describe("Biz product barcode/SKU lookup — scanner support", () => {
+  let barcodeProductId;
+
+  test("Manager creates a product with a barcode", async () => {
+    const res = await request(app)
+      .post("/api/v1/biz/products")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId)
+      .send({
+        businessId, categoryId,
+        name: "Scanner Test Soda", barcode: "6009123456789", sku: "SCAN-001",
+        price: 60, costPrice: 35, stockQty: 40, unit: "pcs",
+      });
+    expect(res.status).toBe(201);
+    expect(res.body.data.barcode).toBe("6009123456789");
+    barcodeProductId = res.body.data.id;
+  });
+
+  test("Attendant can look up the product by its barcode (POS scan)", async () => {
+    const res = await request(app)
+      .get("/api/v1/biz/products/barcode/6009123456789")
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId)
+      .query({ businessId });
+    expect(res.status).toBe(200);
+    expect(res.body.data.id).toBe(barcodeProductId);
+  });
+
+  test("Lookup also matches by SKU as a fallback (some items are labeled with SKU barcodes, not a manufacturer barcode)", async () => {
+    const res = await request(app)
+      .get("/api/v1/biz/products/barcode/SCAN-001")
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId)
+      .query({ businessId });
+    expect(res.status).toBe(200);
+    expect(res.body.data.id).toBe(barcodeProductId);
+  });
+
+  test("An unrecognized code returns 404, not a crash", async () => {
+    const res = await request(app)
+      .get("/api/v1/biz/products/barcode/NOT-A-REAL-CODE")
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId)
+      .query({ businessId });
+    expect(res.status).toBe(404);
+  });
+
+  test("A lookup for another business's barcode does not leak across businesses", async () => {
+    const res = await request(app)
+      .post("/api/v1/biz/businesses")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId)
+      .send({ type: "pharmacy", name: `Other Business ${Date.now()}` });
+    expect(res.status).toBe(201);
+    const otherBusinessId = res.body.data.id;
+
+    const lookup = await request(app)
+      .get("/api/v1/biz/products/barcode/6009123456789")
+      .set("Authorization", `Bearer ${attendantToken}`)
+      .set("x-station-id", stationId)
+      .query({ businessId: otherBusinessId });
+    expect(lookup.status).toBe(404);
+  });
+});
+
 // ── POS sales (Attendant can process) ────────────────────────────────────────
 
 describe("Biz POS sales", () => {

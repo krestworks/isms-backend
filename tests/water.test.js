@@ -8,6 +8,15 @@
  * that role — this is exercised as the permission boundary throughout.
  */
 
+jest.mock("../src/services/emailService", () => ({
+  sendInviteEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendPasswordResetEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendPayslipEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendInvoiceEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendEmailVerificationEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendLoginOtpEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+}));
+
 const { app, request, resetTestDb } = require("./helpers");
 
 let adminToken;
@@ -305,11 +314,17 @@ describe("Water orders", () => {
     expect(res.status).toBe(403);
   });
 
-  test("ordering more than the remaining available stock is rejected (422)", async () => {
+  test("recording an order never blocks on stock — the constraint applies only at delivery", async () => {
     const res = await stationHeader(managerToken).post("/api/v1/water/orders").send({
       date: new Date().toISOString().split("T")[0], client: "Overreach Ltd", litres: 999999, pricePerLitre: 3.5,
     });
-    expect(res.status).toBe(422);
+    expect(res.status).toBe(201);
+
+    const delivered = await stationHeader(managerToken).put(`/api/v1/water/orders/${res.body.data.id}`).send({ orderStatus: "delivered" });
+    expect(delivered.status).toBe(422);
+
+    // Cancel so this oversized order doesn't linger and skew other assertions in this file.
+    await stationHeader(managerToken).put(`/api/v1/water/orders/${res.body.data.id}`).send({ orderStatus: "cancelled" });
   });
 
   test("Manager cancels an order", async () => {
@@ -420,7 +435,7 @@ describe("Water invoices", () => {
     expect(res.body.data.status).toBe("paid");
   });
 
-  test("Manager emails the invoice (dev mode logs, does not error)", async () => {
+  test("Manager emails the invoice", async () => {
     const res = await stationHeader(managerToken).post(`/api/v1/water/invoices/${invoiceId}/email`).send({ email: "client@example.com" });
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);

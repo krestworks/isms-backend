@@ -134,20 +134,21 @@ async function createAccount(req, res, next) {
       const link = `${config.frontendUrl}/activate?token=${rawToken}`;
       sendSMS(adminPhone, `You've been invited to ISMS as Admin for ${name}. Activate your account: ${link}`).catch(() => {});
     }
+    if (!emailResult.sent) {
+      console.error(`[ACCOUNTS] Admin invite email failed for ${emailLower}: ${emailResult.reason}`);
+    }
 
-    const response = {
+    res.status(201).json({
       success: true,
-      message: `Account "${name}" created. Invite sent to ${emailLower}.`,
+      message: emailResult.sent
+        ? `Account "${name}" created. Invite sent to ${emailLower}.`
+        : `Account "${name}" created, but the invite email failed to send (${emailResult.reason}). Use "Resend Invite" from the account list.`,
+      emailSent: emailResult.sent,
       data: {
         account: { id: account.id, name: account.name, status: account.status },
         adminUser: { id: adminUser.id, email: adminUser.email, name: adminUser.name, status: adminUser.status },
       },
-    };
-    if (config.isDev && emailResult.dev) {
-      response.dev_invite_link = emailResult.link;
-    }
-
-    res.status(201).json(response);
+    });
   } catch (err) {
     next(err);
   }
@@ -296,12 +297,17 @@ async function resendAdminInvite(req, res, next) {
       const link = `${config.frontendUrl}/activate?token=${rawToken}`;
       sendSMS(adminUser.phone, `Your ISMS activation link (expires in 48h): ${link}`).catch(() => {});
     }
-
-    const response = { success: true, message: `Invite resent to ${adminUser.email}` };
-    if (config.isDev && emailResult.dev) {
-      response.dev_invite_link = emailResult.link;
+    if (!emailResult.sent) {
+      console.error(`[ACCOUNTS] Resend admin invite email failed for ${adminUser.email}: ${emailResult.reason}`);
     }
-    res.json(response);
+
+    res.json({
+      success: true,
+      message: emailResult.sent
+        ? `Invite resent to ${adminUser.email}`
+        : `Invite token refreshed, but the email failed to send (${emailResult.reason}). Try again shortly.`,
+      emailSent: emailResult.sent,
+    });
   } catch (err) {
     next(err);
   }

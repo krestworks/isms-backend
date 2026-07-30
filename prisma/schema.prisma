@@ -396,6 +396,11 @@ model PublicHoliday {
   stationId   String   @default("global")
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+
+  // Was missing entirely — createHoliday() already had a P2002 handler that
+  // could never fire, letting repeated "Load Kenya Defaults" clicks (or any
+  // repeat create) pile up unlimited duplicate rows for the same holiday.
+  @@unique([name, date, stationId])
 }
 
 model LeaveBalance {
@@ -406,6 +411,12 @@ model LeaveBalance {
   total       Float
   used        Float  @default(0)
   pending     Float  @default(0)
+  // Watermark for "monthly" accrualType leave types — how far accrual has been
+  // applied up to. Null means never accrued yet (e.g. "annual" types, which are
+  // front-loaded once and never touched by the accrual engine). See
+  // src/services/leaveAccrualService.js — accrual is computed lazily on read/
+  // submit, not via a cron job, so this just needs to be a watermark, not a log.
+  lastAccrualDate DateTime?
 
   employee  Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   leaveType LeaveType @relation(fields: [leaveTypeId], references: [id])
@@ -786,6 +797,7 @@ model LpgOrder {
   deliveryAddress String?
   deliveryDate    DateTime?
   notes           String?
+  saleId          String?   @unique
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 }
@@ -880,6 +892,7 @@ model WaterOrder {
   deliveryAddress String?
   deliveryDate    DateTime?
   notes           String?
+  saleId          String?   @unique
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 }

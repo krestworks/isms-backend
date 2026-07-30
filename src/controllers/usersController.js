@@ -201,31 +201,36 @@ async function createUser(req, res, next) {
       }
     }
 
-    const response = {
-      success: true,
-      message: useInvite
-        ? `User created. Activation invite sent to ${email}.`
-        : `User created. A verification email was sent to ${email} — they must verify it before logging in.`,
-      data: await buildUserSummary(user),
-    };
-
+    let emailResult;
     if (useInvite) {
-      const emailResult = await sendInviteEmail(email, name, rawToken, defaultRole);
+      emailResult = await sendInviteEmail(email, name, rawToken, defaultRole);
       if (phone) {
         const link = `${config.frontendUrl}/activate?token=${rawToken}`;
         sendSMS(phone, `You've been added to ISMS as ${defaultRole}. Activate your account: ${link}`).catch(() => {});
       }
-      if (config.isDev && emailResult.dev) {
-        response.dev_invite_link = emailResult.link;
-      }
     } else {
-      const emailResult = await sendEmailVerificationEmail(email, name, rawVerifyToken);
-      if (config.isDev && emailResult.dev) {
-        response.dev_verify_link = emailResult.link;
-      }
+      emailResult = await sendEmailVerificationEmail(email, name, rawVerifyToken);
+    }
+    if (!emailResult.sent) {
+      console.error(`[USERS] ${useInvite ? "Invite" : "Verification"} email failed for ${email}: ${emailResult.reason}`);
     }
 
-    res.status(201).json(response);
+    res.status(201).json({
+      success: true,
+      message: useInvite
+        ? (emailResult.sent
+            ? `User created. Activation invite sent to ${email}.`
+            : `User created, but the activation invite email failed to send (${emailResult.reason}). Use "Resend Invite" once the issue is fixed.`)
+        : (emailResult.sent
+            ? `User created. A verification email was sent to ${email} — they must verify it before logging in.`
+            : `User created, but the verification email failed to send (${emailResult.reason}). Ask them to use "Resend verification email".`),
+      data: await buildUserSummary(user),
+      emailSent: emailResult.sent,
+      ...(!emailResult.sent ? { emailError: emailResult.reason } : {}),
+      // Admin-facing manual fallback — lets the invite be shared through another
+      // channel (WhatsApp/Slack/etc.) if the email bounces or lands in spam.
+      ...(useInvite ? { inviteLink: `${config.frontendUrl}/activate?token=${rawToken}` } : {}),
+    });
   } catch (err) {
     next(err);
   }
@@ -426,11 +431,19 @@ async function resendInvite(req, res, next) {
       const link = `${config.frontendUrl}/activate?token=${rawToken}`;
       sendSMS(user.phone, `Your ISMS activation link (expires 48h): ${link}`).catch(() => {});
     }
+    if (!emailResult.sent) {
+      console.error(`[USERS] Resend invite email failed for ${user.email}: ${emailResult.reason}`);
+    }
 
-    const response = { success: true, message: `Invite resent to ${user.email}` };
-    if (config.isDev && emailResult.dev) response.dev_invite_link = emailResult.link;
-
-    res.json(response);
+    res.json({
+      success: true,
+      message: emailResult.sent
+        ? `Invite resent to ${user.email}`
+        : `Invite token refreshed, but the email failed to send (${emailResult.reason}). Try again shortly.`,
+      emailSent: emailResult.sent,
+      ...(!emailResult.sent ? { emailError: emailResult.reason } : {}),
+      inviteLink: `${config.frontendUrl}/activate?token=${rawToken}`,
+    });
   } catch (err) {
     next(err);
   }
@@ -535,16 +548,18 @@ async function bulkInviteFromHr(req, res, next) {
         }
       }
 
-      const link = `${config.frontendUrl}/activate?token=${rawToken}`;
-      // Attempt email (non-blocking)
       const userName = emp.user?.name || empName || "Staff Member";
-      sendInviteEmail(userEmail, userName, rawToken, roles[0] || "Employee").catch(() => {});
+      const emailResult = await sendInviteEmail(userEmail, userName, rawToken, roles[0] || "Employee");
+      if (!emailResult.sent) {
+        console.error(`[USERS] Bulk invite email failed for ${userEmail}: ${emailResult.reason}`);
+      }
 
       results.push({
         employeeId,
         email: userEmail,
         name: userName,
-        ...(config.isDev ? { dev_invite_link: link } : {}),
+        emailSent: emailResult.sent,
+        ...(emailResult.sent ? {} : { emailError: emailResult.reason }),
       });
     }
 

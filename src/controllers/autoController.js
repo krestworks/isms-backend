@@ -1,5 +1,6 @@
 const prisma = require("../config/prisma");
 const permissionService = require("../services/permissionService");
+const { canAccessStation } = require("../middleware/station");
 const inventorySync = require("../services/inventorySyncService");
 const { sendInvoiceEmail } = require("../services/emailService");
 const { buildInvoiceHtml } = require("../utils/invoiceHtml");
@@ -7,6 +8,7 @@ const { getBrandingForStation, wrapPrintHtml } = require("../utils/printDoc");
 const { htmlToPdfBuffer } = require("../services/pdfService");
 const { qrDataUrl } = require("../utils/qrCode");
 const { getModulePaymentDetails, invoiceFooterHtml } = require("../utils/paymentDetails");
+const { buildSaleReceiptHtml } = require("../utils/saleReceiptHtml");
 
 async function resolveStation(req) {
   const hasSV = await permissionService.hasPermission(req.user.sub, "global", "stations.view");
@@ -65,6 +67,11 @@ exports.createServiceRecord = async (req, res) => {
 
 exports.updateServiceRecord = async (req, res) => {
   try {
+    const existing = await prisma.autoServiceRecord.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Service record not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, vehicleReg, vehicleMake, customerName, customerPhone, serviceType, description,
       technician, estimatedCost, actualCost, status, startTime, endTime } = req.body;
     const data = await prisma.autoServiceRecord.update({
@@ -126,6 +133,9 @@ exports.updateBill = async (req, res) => {
   try {
     const existing = await prisma.autoBill.findUnique({ where: { id: req.params.id } });
     if (!existing) return res.status(404).json({ success: false, message: "Bill not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, serviceRef, customerName, vehicleReg, labourCharges, partsCost, discount,
       paymentMethod, paymentStatus, paidAmount } = req.body;
     // Merge with existing values so a partial update (e.g. just paidAmount) still
@@ -150,6 +160,45 @@ async function deleteBillCore(id) {
   return { id };
 }
 exports.deleteBillCore = deleteBillCore;
+
+exports.downloadBillReceiptPdf = async (req, res) => {
+  try {
+    const bill = await prisma.autoBill.findUnique({ where: { id: req.params.id } });
+    if (!bill) return res.status(404).json({ success: false, message: "Bill not found" });
+    if (!await canAccessStation(req, bill.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
+    const branding = await getBrandingForStation(bill.stationId);
+    const bodyHtml = buildSaleReceiptHtml({
+      receiptNo: bill.billNo,
+      date: bill.date,
+      details: [
+        { label: "Customer", value: bill.customerName },
+        { label: "Vehicle Reg", value: bill.vehicleReg },
+        { label: "Service Ref", value: bill.serviceRef },
+        { label: "Labour Charges", value: `KES ${bill.labourCharges.toLocaleString()}` },
+        { label: "Parts Cost", value: `KES ${bill.partsCost.toLocaleString()}` },
+      ],
+      amountRows: [
+        ...(bill.discount > 0 ? [{ label: "Discount", value: bill.discount, negative: true }] : []),
+        { label: "TOTAL", value: bill.totalAmount, emphasis: true },
+        { label: "Paid", value: bill.paidAmount },
+        ...(bill.balance > 0 ? [{ label: "Balance", value: bill.balance }] : []),
+      ],
+      paymentMethod: bill.paymentMethod,
+      paymentStatus: bill.paymentStatus,
+    });
+    const html = wrapPrintHtml({
+      docTitle: "SALE RECEIPT", docRef: bill.billNo,
+      docDate: new Date(bill.date).toLocaleDateString("en-GB"),
+      branding, bodyHtml,
+    });
+    const pdf = await htmlToPdfBuffer(html);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="receipt-${bill.billNo}.pdf"`);
+    res.send(pdf);
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+};
 
 // ── Invoices ──────────────────────────────────────────────────────────────────
 
@@ -188,6 +237,11 @@ exports.createInvoice = async (req, res) => {
 
 exports.updateInvoice = async (req, res) => {
   try {
+    const existing = await prisma.autoInvoice.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Invoice not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, dueDate, type, client, vehicleReg, serviceRef, items, status } = req.body;
     const updData = { ...(date && { date: toISO(date) }),
       ...(dueDate !== undefined && { dueDate: dueDate ? toISO(dueDate) : null }),
@@ -220,7 +274,6 @@ exports.emailInvoice = async (req, res) => {
 
     const invoiceHtml = buildInvoiceHtml({ ...inv, items: JSON.parse(inv.items || "[]") });
     const result = await sendInvoiceEmail({ to: email, name: name || inv.client, invoiceNo: inv.invoiceNo, invoiceHtml });
-    if (result.dev) return res.json({ success: true, message: `[DEV] Invoice email logged to console for ${email}`, dev: true });
     if (!result.sent) return res.status(500).json({ success: false, message: result.reason || "Failed to send email" });
     res.json({ success: true, message: `Invoice emailed to ${email}` });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
@@ -290,6 +343,11 @@ exports.createPart = async (req, res) => {
 
 exports.updatePart = async (req, res) => {
   try {
+    const existing = await prisma.autoPart.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Part not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { name, category, partNumber, supplier, buyingPrice, sellingPrice, stockQty, reorderLevel, status } = req.body;
     const data = await prisma.autoPart.update({
       where: { id: req.params.id },
@@ -312,6 +370,11 @@ exports.updatePart = async (req, res) => {
 
 exports.deletePart = async (req, res) => {
   try {
+    const existing = await prisma.autoPart.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Part not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     await prisma.autoPart.delete({ where: { id: req.params.id } });
     await inventorySync.deleteSource("auto", req.params.id);
     res.json({ success: true });
@@ -352,6 +415,9 @@ exports.updatePricing = async (req, res) => {
   try {
     const existing = await prisma.autoServicePrice.findUnique({ where: { id: req.params.id } });
     if (!existing) return res.status(404).json({ success: false, message: "Pricing not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { serviceName, category, labourCost, partsEstimate, duration, warranty, status } = req.body;
     const lc = labourCost != null ? +labourCost : existing.labourCost;
     const pe = partsEstimate != null ? +partsEstimate : existing.partsEstimate;
@@ -365,6 +431,11 @@ exports.updatePricing = async (req, res) => {
 
 exports.deletePricing = async (req, res) => {
   try {
+    const existing = await prisma.autoServicePrice.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Pricing not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     await prisma.autoServicePrice.delete({ where: { id: req.params.id } });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
@@ -401,6 +472,11 @@ exports.createTechnician = async (req, res) => {
 
 exports.updateTechnician = async (req, res) => {
   try {
+    const existing = await prisma.autoTechnician.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Technician not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { name, phone, specialization, experience, certifications, dailyRate, jobsCompleted, rating, status } = req.body;
     const data = await prisma.autoTechnician.update({
       where: { id: req.params.id },
@@ -416,6 +492,11 @@ exports.updateTechnician = async (req, res) => {
 
 exports.deleteTechnician = async (req, res) => {
   try {
+    const existing = await prisma.autoTechnician.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Technician not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     await prisma.autoTechnician.delete({ where: { id: req.params.id } });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }

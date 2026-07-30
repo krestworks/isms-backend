@@ -32,15 +32,6 @@ const config = {
 
   get isProd() { return this.nodeEnv === "production"; },
   get isDev()  { return this.nodeEnv !== "production"; },
-  // Controls whether OTP codes are echoed back in API responses (dev_otp/dev_email)
-  // for manual testing. Defaults to isDev, but ENABLE_OTP_DEV=false forces it off
-  // even in development (e.g. once real email delivery is confirmed working) and
-  // ENABLE_OTP_DEV=true forces it on. Never enable in production.
-  get otpDevDisplay() {
-    if (process.env.ENABLE_OTP_DEV === "false") return false;
-    if (process.env.ENABLE_OTP_DEV === "true")  return this.isDev; // still never in prod
-    return this.isDev;
-  },
 };
 
 const WEAK_SECRETS = [

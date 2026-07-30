@@ -4,6 +4,15 @@
  * account status management, and access-control checks.
  */
 
+jest.mock("../src/services/emailService", () => ({
+  sendInviteEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendPasswordResetEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendPayslipEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendInvoiceEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendEmailVerificationEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendLoginOtpEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+}));
+
 const { app, request } = require("./helpers");
 
 let superAdminToken;
@@ -48,7 +57,7 @@ describe("POST /api/v1/accounts", () => {
     expect(res.body.success).toBe(true);
     expect(res.body.data.account.name).toBe("Test Petrol Co");
     expect(res.body.data.adminUser.status).toBe("Pending");
-    expect(res.body.dev_invite_link).toMatch(/\/activate\?token=/);
+    expect(res.body.emailSent).toBe(true);
 
     createdAccountId = res.body.data.account.id;
     adminUserId      = res.body.data.adminUser.id;
@@ -203,6 +212,6 @@ describe("POST /api/v1/accounts/:id/resend-invite", () => {
       .set("Authorization", `Bearer ${superAdminToken}`);
 
     expect(res.status).toBe(200);
-    expect(res.body.dev_invite_link).toMatch(/\/activate\?token=/);
+    expect(res.body.emailSent).toBe(true);
   });
 });

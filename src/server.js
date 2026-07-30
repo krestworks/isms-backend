@@ -43,9 +43,10 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization", "x-station-id"],
 }));
 
-// ── Body parsing — 100kb limit (prevents large-payload attacks) ───────────────
-app.use(express.json({ limit: "100kb" }));
-app.use(express.urlencoded({ extended: false, limit: "100kb" }));
+// ── Body parsing — 3mb limit (base64 branding logos/photos need headroom above
+// raw JSON payloads; still far below the 8mb public CV-upload limit below) ────
+app.use(express.json({ limit: "3mb" }));
+app.use(express.urlencoded({ extended: false, limit: "3mb" }));
 app.use(cookieParser());
 
 // ── Global rate limiter — catch-all safety net (200 req/min per IP) ──────────

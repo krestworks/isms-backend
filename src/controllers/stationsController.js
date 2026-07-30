@@ -5,6 +5,17 @@ const { hasPermission } = require("../services/permissionService");
 const VALID_TYPES   = ["Branch", "Headquarters", "Franchise", "Depot", "Region", "Outlet"];
 const VALID_STATUSES = ["Active", "Inactive", "Maintenance"];
 
+// listStations/getStation already enforce this same boundary — update/delete/
+// restore/updateStationModule fetched by id and mutated directly with no
+// account check at all, letting an Admin (stations.manage is per-account, not
+// SuperAdmin-only) update, soft-delete, restore, or toggle modules for a
+// station belonging to an entirely different business account just by
+// guessing/enumerating its id.
+function ownsStation(req, station) {
+  if (!req.user.accountId) return true; // SuperAdmin — unrestricted
+  return station.accountId === req.user.accountId;
+}
+
 // ── GET /stations ─────────────────────────────────────────────────────────────
 
 async function listStations(req, res, next) {
@@ -122,6 +133,9 @@ async function updateStation(req, res, next) {
     if (!station || station.deletedAt) {
       return res.status(404).json({ success: false, message: "Station not found" });
     }
+    if (!ownsStation(req, station)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
 
     if (type && !VALID_TYPES.includes(type)) {
       return res.status(422).json({ success: false, message: `type must be one of: ${VALID_TYPES.join(", ")}` });
@@ -165,6 +179,9 @@ async function deleteStation(req, res, next) {
     if (!station || station.deletedAt) {
       return res.status(404).json({ success: false, message: "Station not found" });
     }
+    if (!ownsStation(req, station)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
 
     await prisma.station.update({
       where: { id: req.params.id },
@@ -186,6 +203,9 @@ async function restoreStation(req, res, next) {
   try {
     const station = await prisma.station.findUnique({ where: { id: req.params.id } });
     if (!station) return res.status(404).json({ success: false, message: "Station not found" });
+    if (!ownsStation(req, station)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     if (!station.deletedAt) {
       return res.status(409).json({ success: false, message: "Station is not scheduled for deletion" });
     }
@@ -274,6 +294,13 @@ async function updateStationModule(req, res, next) {
     const { isEnabled } = req.body;
     if (!ALL_MODULES.includes(module)) {
       return res.status(422).json({ success: false, message: "Invalid module name" });
+    }
+    const station = await prisma.station.findUnique({ where: { id } });
+    if (!station || station.deletedAt) {
+      return res.status(404).json({ success: false, message: "Station not found" });
+    }
+    if (!ownsStation(req, station)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
     }
     const mod = await prisma.stationModule.upsert({
       where: { stationId_module: { stationId: id, module } },

@@ -23,9 +23,6 @@ function getTransporter() {
 /**
  * Send an invitation / account-activation email.
  *
- * Dev mode (no SMTP configured): logs the link to the console and returns it
- * in the response as `dev_invite_link` so manual testing works without SMTP.
- *
  * @param {string} to      - recipient email
  * @param {string} name    - recipient display name
  * @param {string} token   - raw 64-char hex invite token
@@ -35,19 +32,9 @@ async function sendInviteEmail(to, name, token, role = "user") {
   const link = `${config.frontendUrl}/activate?token=${token}`;
   const from = config.smtp.from || "ISMS Platform <noreply@isms.co.ke>";
 
-  if (!config.smtp.host) {
-    console.log(`[EMAIL DEV] ─────────────────────────────────────`);
-    console.log(`[EMAIL DEV]  To:      ${to}`);
-    console.log(`[EMAIL DEV]  Subject: You've been invited to ISMS`);
-    console.log(`[EMAIL DEV]  Hi ${name} — activate your ${role} account:`);
-    console.log(`[EMAIL DEV]  ${link}`);
-    console.log(`[EMAIL DEV] ─────────────────────────────────────`);
-    return { sent: false, dev: true, link, to };
-  }
-
   const transport = getTransporter();
   if (!transport) {
-    console.warn("[EMAIL] SMTP not configured — invite not sent to", to);
+    console.error("[EMAIL] SMTP not configured — invite not sent to", to);
     return { sent: false, reason: "smtp_not_configured" };
   }
 
@@ -79,13 +66,11 @@ async function sendInviteEmail(to, name, token, role = "user") {
 async function sendPasswordResetEmail(to, name, otp) {
   const from = config.smtp.from || "ISMS Platform <noreply@isms.co.ke>";
 
-  if (!config.smtp.host) {
-    console.log(`[EMAIL DEV]  OTP for ${to}: ${otp}`);
-    return { sent: false, dev: true, otp, to };
-  }
-
   const transport = getTransporter();
-  if (!transport) return { sent: false, reason: "smtp_not_configured" };
+  if (!transport) {
+    console.error("[EMAIL] SMTP not configured — password reset OTP not sent to", to);
+    return { sent: false, reason: "smtp_not_configured" };
+  }
 
   const text = `Hi ${name},\n\nYour ISMS password reset code is: ${otp}\n\nIt expires in 10 minutes. Do not share it.\n\nISMS Platform`;
   const html = `<p>Hi <strong>${name}</strong>,</p>
@@ -119,19 +104,9 @@ async function sendEmailVerificationEmail(to, name, token) {
   const link = `${config.frontendUrl}/verify-email?token=${token}`;
   const from = config.smtp.from || "ISMS Platform <noreply@isms.co.ke>";
 
-  if (!config.smtp.host) {
-    console.log(`[EMAIL DEV] ─────────────────────────────────────`);
-    console.log(`[EMAIL DEV]  To:      ${to}`);
-    console.log(`[EMAIL DEV]  Subject: Verify your ISMS email address`);
-    console.log(`[EMAIL DEV]  Hi ${name} — verify your email:`);
-    console.log(`[EMAIL DEV]  ${link}`);
-    console.log(`[EMAIL DEV] ─────────────────────────────────────`);
-    return { sent: false, dev: true, link, to };
-  }
-
   const transport = getTransporter();
   if (!transport) {
-    console.warn("[EMAIL] SMTP not configured — verification email not sent to", to);
+    console.error("[EMAIL] SMTP not configured — verification email not sent to", to);
     return { sent: false, reason: "smtp_not_configured" };
   }
 
@@ -185,13 +160,11 @@ async function sendEmailVerificationEmail(to, name, token) {
 async function sendLoginOtpEmail(to, name, otp) {
   const from = config.smtp.from || "ISMS Platform <noreply@isms.co.ke>";
 
-  if (!config.smtp.host) {
-    console.log(`[EMAIL DEV]  Login OTP for ${to}: ${otp}`);
-    return { sent: false, dev: true, otp, to };
-  }
-
   const transport = getTransporter();
-  if (!transport) return { sent: false, reason: "smtp_not_configured" };
+  if (!transport) {
+    console.error("[EMAIL] SMTP not configured — login OTP not sent to", to);
+    return { sent: false, reason: "smtp_not_configured" };
+  }
 
   const html = `<!DOCTYPE html>
 <html>
@@ -272,13 +245,11 @@ function escHtml(str) {
 async function sendPayslipEmail({ to, name, month, payslipHtml, companyName = "ISMS" }) {
   const from = config.smtp.from || `${companyName} Payroll <noreply@isms.co.ke>`;
 
-  if (!config.smtp.host) {
-    console.log(`[EMAIL DEV] Payslip for ${to} — month: ${month}`);
-    return { sent: false, dev: true, to };
-  }
-
   const transport = getTransporter();
-  if (!transport) return { sent: false, reason: "smtp_not_configured" };
+  if (!transport) {
+    console.error("[EMAIL] SMTP not configured — payslip not sent to", to);
+    return { sent: false, reason: "smtp_not_configured" };
+  }
 
   const html = `<!DOCTYPE html>
 <html><head><meta charset="utf-8">
@@ -326,13 +297,11 @@ async function sendPayslipEmail({ to, name, month, payslipHtml, companyName = "I
 async function sendInvoiceEmail({ to, name, invoiceNo, invoiceHtml, companyName = "ISMS" }) {
   const from = config.smtp.from || `${companyName} <noreply@isms.co.ke>`;
 
-  if (!config.smtp.host) {
-    console.log(`[EMAIL DEV] Invoice ${invoiceNo} for ${to}`);
-    return { sent: false, dev: true, to };
-  }
-
   const transport = getTransporter();
-  if (!transport) return { sent: false, reason: "smtp_not_configured" };
+  if (!transport) {
+    console.error("[EMAIL] SMTP not configured — invoice not sent to", to);
+    return { sent: false, reason: "smtp_not_configured" };
+  }
 
   const html = `<!DOCTYPE html>
 <html><head><meta charset="utf-8">

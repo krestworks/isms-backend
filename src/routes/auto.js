@@ -2,11 +2,13 @@
 const { Router } = require("express");
 const { authenticate } = require("../middleware/auth");
 const { requirePermission } = require("../middleware/authorize");
+const { requireModuleEnabled } = require("../middleware/moduleGate");
 const { requestAction } = require("../controllers/approvalsController");
 const c = require("../controllers/autoController");
 
 const router = Router();
 router.use(authenticate);
+router.use(requireModuleEnabled("auto"));
 
 router.get("/service-records",       requirePermission("auto.jobs.view"),   c.listServiceRecords);
 router.post("/service-records",      requirePermission("auto.jobs.create"), c.createServiceRecord);
@@ -17,6 +19,7 @@ router.get("/bills",       requirePermission("auto.billing.view"),   c.listBills
 router.post("/bills",      requirePermission("auto.billing.manage"), c.createBill);
 router.put("/bills/:id",   requirePermission("auto.billing.manage"), c.updateBill);
 router.delete("/bills/:id",requirePermission("auto.billing.manage"), requestAction("AutoBill"));
+router.get("/bills/:id/receipt.pdf", requirePermission("auto.billing.view"), c.downloadBillReceiptPdf);
 
 router.get("/invoices",       requirePermission("auto.billing.view"),   c.listInvoices);
 router.post("/invoices",      requirePermission("auto.invoices.issue"), c.createInvoice);

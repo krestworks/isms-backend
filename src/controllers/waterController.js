@@ -1,5 +1,6 @@
 const prisma = require("../config/prisma");
 const permissionService = require("../services/permissionService");
+const { canAccessStation } = require("../middleware/station");
 const financeSync = require("../services/financeSyncService");
 const { sendInvoiceEmail } = require("../services/emailService");
 const { buildInvoiceHtml } = require("../utils/invoiceHtml");
@@ -7,6 +8,7 @@ const { getBrandingForStation, wrapPrintHtml } = require("../utils/printDoc");
 const { htmlToPdfBuffer } = require("../services/pdfService");
 const { qrDataUrl } = require("../utils/qrCode");
 const { getModulePaymentDetails, invoiceFooterHtml } = require("../utils/paymentDetails");
+const { buildSaleReceiptHtml } = require("../utils/saleReceiptHtml");
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -35,18 +37,21 @@ const invoiceNo = () => `WINV-${Date.now().toString(36).toUpperCase()}`;
 // fleet loading) subtracts from the same pool, so a sale can't succeed while
 // an order or distribution run has already committed the same litres, and
 // vice versa. Cancelled orders and voided sales don't count against stock.
+// Orders are demand, not a reservation — they no longer consume available
+// stock the moment they're placed (see createOrder/updateOrder). Only actual
+// stock leaving the station counts: retail sales, delivered orders (which
+// convert into a WaterSale at that point, so they're already captured by
+// salesAgg), and distribution truck loads.
 async function getAvailableWater(stationId) {
-  const [prodAgg, salesAgg, orderAgg, distAgg] = await Promise.all([
+  const [prodAgg, salesAgg, distAgg] = await Promise.all([
     prisma.waterProduction.aggregate({ where: { stationId }, _sum: { netOutput: true } }),
     prisma.waterSale.aggregate({ where: { stationId, paymentStatus: { not: "voided" } }, _sum: { litres: true } }),
-    prisma.waterOrder.aggregate({ where: { stationId, orderStatus: { not: "cancelled" } }, _sum: { litres: true } }),
     prisma.waterDistribution.aggregate({ where: { stationId }, _sum: { litresLoaded: true } }),
   ]);
   const totalProduced = prodAgg._sum.netOutput ?? 0;
   const totalSold      = salesAgg._sum.litres      ?? 0;
-  const totalOrdered   = orderAgg._sum.litres       ?? 0;
   const totalLoaded    = distAgg._sum.litresLoaded ?? 0;
-  return totalProduced - totalSold - totalOrdered - totalLoaded;
+  return totalProduced - totalSold - totalLoaded;
 }
 
 // ── Production ────────────────────────────────────────────────────────────────
@@ -83,6 +88,11 @@ exports.createProduction = async (req, res) => {
 
 exports.updateProduction = async (req, res) => {
   try {
+    const existing = await prisma.waterProduction.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Production record not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, shift, litresProduced, litresWasted, operator, machineId, status, notes } = req.body;
     const lp = litresProduced != null ? +litresProduced : undefined;
     const lw = litresWasted != null ? +litresWasted : undefined;
@@ -135,6 +145,11 @@ exports.createEquipment = async (req, res) => {
 
 exports.updateEquipment = async (req, res) => {
   try {
+    const existing = await prisma.waterEquipment.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Equipment not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { name, type, serialNo, status, lastMaintenance, nextMaintenance, location } = req.body;
     const data = await prisma.waterEquipment.update({
       where: { id: req.params.id },
@@ -206,6 +221,11 @@ exports.createSale = async (req, res) => {
 
 exports.updateSale = async (req, res) => {
   try {
+    const existing = await prisma.waterSale.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Sale not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, customer, litres, pricePerLitre, discount, paymentMethod, paymentStatus, attendant } = req.body;
     const l = litres != null ? +litres : undefined; const p = pricePerLitre != null ? +pricePerLitre : undefined; const d = discount != null ? +discount : undefined;
     const data = await prisma.waterSale.update({
@@ -234,6 +254,42 @@ async function voidSaleCore(saleId) {
 }
 exports.voidSaleCore = voidSaleCore;
 
+exports.downloadSaleReceiptPdf = async (req, res) => {
+  try {
+    const sale = await prisma.waterSale.findUnique({ where: { id: req.params.id } });
+    if (!sale) return res.status(404).json({ success: false, message: "Sale not found" });
+    if (!await canAccessStation(req, sale.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
+    const branding = await getBrandingForStation(sale.stationId);
+    const bodyHtml = buildSaleReceiptHtml({
+      receiptNo: sale.receiptNo,
+      date: sale.date,
+      details: [
+        { label: "Litres", value: `${sale.litres.toLocaleString()} L` },
+        { label: "Price/Litre", value: `KES ${sale.pricePerLitre.toLocaleString()}` },
+        { label: "Attendant", value: sale.attendant },
+        { label: "Customer", value: sale.customer },
+      ],
+      amountRows: [
+        ...(sale.discount > 0 ? [{ label: "Discount", value: sale.discount, negative: true }] : []),
+        { label: "TOTAL", value: sale.totalAmount, emphasis: true },
+      ],
+      paymentMethod: sale.paymentMethod,
+      paymentStatus: sale.paymentStatus,
+    });
+    const html = wrapPrintHtml({
+      docTitle: "SALE RECEIPT", docRef: sale.receiptNo,
+      docDate: new Date(sale.date).toLocaleDateString("en-GB"),
+      branding, bodyHtml,
+    });
+    const pdf = await htmlToPdfBuffer(html);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="receipt-${sale.receiptNo}.pdf"`);
+    res.send(pdf);
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+};
+
 // ── Orders ────────────────────────────────────────────────────────────────────
 
 exports.listOrders = async (req, res) => {
@@ -261,14 +317,9 @@ exports.createOrder = async (req, res) => {
     if (!date || !client || litres == null) return res.status(400).json({ success: false, message: "date, client, litres required" });
     const l = +litres; const p = +pricePerLitre || 0;
 
-    const available = await getAvailableWater(stationId);
-    if (available < l) {
-      return res.status(422).json({
-        success: false,
-        message: `Insufficient water stock: ${available.toFixed(0)}L available, ${l}L requested. Log production first.`,
-      });
-    }
-
+    // Orders record demand, not fulfillment — stock is only checked when an
+    // order is actually marked "delivered" (see updateOrder), the point at
+    // which it converts into a real WaterSale and litres leave the tank.
     const data = await prisma.waterOrder.create({
       data: { stationId, orderNo: orderNo(), date: toISO(date), client, clientPhone, litres: l, pricePerLitre: p,
         totalAmount: l * p, orderStatus, paymentStatus, paymentMethod, processedBy, deliveredBy,
@@ -278,19 +329,65 @@ exports.createOrder = async (req, res) => {
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 
+// An order becomes a sale at the moment it's marked "delivered" — that's when
+// water actually leaves the tank into the customer's hands, so it's the point
+// stock availability is enforced and revenue is recognized. Orders themselves
+// never block on stock (see createOrder); this is the one and only gate.
 exports.updateOrder = async (req, res) => {
   try {
+    const existing = await prisma.waterOrder.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Order not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, client, clientPhone, litres, pricePerLitre, orderStatus, paymentStatus, paymentMethod,
       processedBy, deliveredBy, deliveryAddress, deliveryDate, notes } = req.body;
     const l = litres != null ? +litres : undefined; const p = pricePerLitre != null ? +pricePerLitre : undefined;
-    const data = await prisma.waterOrder.update({
-      where: { id: req.params.id },
-      data: { ...(date && { date: toISO(date) }), client, clientPhone,
-        ...(l != null && { litres: l }), ...(p != null && { pricePerLitre: p }),
-        ...(l != null && p != null && { totalAmount: l * p }),
-        orderStatus, paymentStatus, paymentMethod, processedBy, deliveredBy, deliveryAddress,
-        ...(deliveryDate !== undefined && { deliveryDate: deliveryDate ? toISO(deliveryDate) : null }), notes }
+
+    const becomingDelivered = orderStatus === "delivered" && existing.orderStatus !== "delivered" && !existing.saleId;
+    if (becomingDelivered) {
+      const finalLitres = l ?? existing.litres;
+      const available = await getAvailableWater(existing.stationId);
+      if (available < finalLitres) {
+        return res.status(422).json({
+          success: false,
+          message: `Cannot mark as delivered: insufficient water stock. ${available.toFixed(0)}L available, ${finalLitres}L ordered.`,
+        });
+      }
+    }
+
+    const data = await prisma.$transaction(async (tx) => {
+      const updated = await tx.waterOrder.update({
+        where: { id: req.params.id },
+        data: { ...(date && { date: toISO(date) }), client, clientPhone,
+          ...(l != null && { litres: l }), ...(p != null && { pricePerLitre: p }),
+          ...(l != null && p != null && { totalAmount: l * p }),
+          orderStatus, paymentStatus, paymentMethod, processedBy, deliveredBy, deliveryAddress,
+          ...(deliveryDate !== undefined && { deliveryDate: deliveryDate ? toISO(deliveryDate) : null }), notes }
+      });
+      if (!becomingDelivered) return updated;
+
+      const sale = await tx.waterSale.create({
+        data: {
+          stationId: updated.stationId, date: updated.date, receiptNo: receiptNo(),
+          customer: updated.client, litres: updated.litres, pricePerLitre: updated.pricePerLitre,
+          discount: 0, totalAmount: updated.totalAmount,
+          paymentMethod: updated.paymentMethod, paymentStatus: updated.paymentStatus,
+          attendant: updated.deliveredBy || updated.processedBy || null,
+        },
+      });
+      return tx.waterOrder.update({ where: { id: updated.id }, data: { saleId: sale.id } });
     });
+
+    if (becomingDelivered && data.paymentStatus === "paid") {
+      const sale = await prisma.waterSale.findUnique({ where: { id: data.saleId } });
+      await financeSync.postRevenue({
+        stationId: data.stationId, module: "Water", category: "Water Sales",
+        description: `Water order delivered — ${data.orderNo}`, amount: sale.totalAmount,
+        paymentMethod: sale.paymentMethod, reference: sale.receiptNo,
+      });
+    }
+
     res.json({ success: true, data });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
@@ -346,6 +443,11 @@ exports.createDistribution = async (req, res) => {
 
 exports.updateDistribution = async (req, res) => {
   try {
+    const existingRun = await prisma.waterDistribution.findUnique({ where: { id: req.params.id } });
+    if (!existingRun) return res.status(404).json({ success: false, message: "Distribution run not found" });
+    if (!await canAccessStation(req, existingRun.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, vehicle, driver, destination, litresLoaded, litresDelivered, client, status, departureTime, arrivalTime } = req.body;
     const ll = litresLoaded != null ? +litresLoaded : undefined; const ld = litresDelivered != null ? +litresDelivered : undefined;
     if ((ll != null && ll < 0) || (ld != null && ld < 0)) {
@@ -353,8 +455,7 @@ exports.updateDistribution = async (req, res) => {
     }
     let varianceUpdate = {};
     if (ll != null || ld != null) {
-      const existing = await prisma.waterDistribution.findUnique({ where: { id: req.params.id }, select: { litresLoaded: true, litresDelivered: true } });
-      if (!existing) return res.status(404).json({ success: false, message: "Distribution run not found" });
+      const existing = existingRun;
       const effLoaded = ll ?? existing.litresLoaded;
       const effDelivered = ld ?? existing.litresDelivered;
       if (effDelivered > effLoaded) {
@@ -416,6 +517,11 @@ exports.createInvoice = async (req, res) => {
 
 exports.updateInvoice = async (req, res) => {
   try {
+    const existing = await prisma.waterInvoice.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Invoice not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { date, dueDate, client, type, items, status } = req.body;
     const updData = {
       ...(date && { date: toISO(date) }),
@@ -450,7 +556,6 @@ exports.emailInvoice = async (req, res) => {
 
     const invoiceHtml = buildInvoiceHtml({ ...inv, items: JSON.parse(inv.items || "[]") });
     const result = await sendInvoiceEmail({ to: email, name: name || inv.client, invoiceNo: inv.invoiceNo, invoiceHtml });
-    if (result.dev) return res.json({ success: true, message: `[DEV] Invoice email logged to console for ${email}`, dev: true });
     if (!result.sent) return res.status(500).json({ success: false, message: result.reason || "Failed to send email" });
     res.json({ success: true, message: `Invoice emailed to ${email}` });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
@@ -535,6 +640,11 @@ exports.createPricePackage = async (req, res) => {
 
 exports.updatePricePackage = async (req, res) => {
   try {
+    const existing = await prisma.waterPricePackage.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Price package not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     const { name, litres, price, status } = req.body;
     if (litres != null && +litres <= 0) return res.status(422).json({ success: false, message: "Litres must be greater than 0" });
     const data = await prisma.waterPricePackage.update({
@@ -547,6 +657,11 @@ exports.updatePricePackage = async (req, res) => {
 
 exports.deletePricePackage = async (req, res) => {
   try {
+    const existing = await prisma.waterPricePackage.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ success: false, message: "Price package not found" });
+    if (!await canAccessStation(req, existing.stationId)) {
+      return res.status(403).json({ success: false, message: "Access denied" });
+    }
     await prisma.waterPricePackage.delete({ where: { id: req.params.id } });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }

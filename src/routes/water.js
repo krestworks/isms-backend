@@ -2,10 +2,12 @@ const express = require("express");
 const router = express.Router();
 const { authenticate } = require("../middleware/auth");
 const { requirePermission } = require("../middleware/authorize");
+const { requireModuleEnabled } = require("../middleware/moduleGate");
 const { requestAction } = require("../controllers/approvalsController");
 const ctrl = require("../controllers/waterController");
 
 router.use(authenticate);
+router.use(requireModuleEnabled("water"));
 
 // Summary
 router.get("/summary", requirePermission("water.production.view"), ctrl.getSummary);
@@ -27,6 +29,7 @@ router.get("/sales",            requirePermission("water.production.view"),     
 router.post("/sales",           requirePermission("water.sales.record"),        ctrl.createSale);
 router.put("/sales/:id",        requirePermission("water.sales.record"),        ctrl.updateSale);
 router.delete("/sales/:id",     requirePermission("water.sales.record"),        requestAction("WaterSale"));
+router.get("/sales/:id/receipt.pdf", requirePermission("water.production.view"), ctrl.downloadSaleReceiptPdf);
 
 // Orders
 router.get("/orders",           requirePermission("water.production.view"),     ctrl.listOrders);

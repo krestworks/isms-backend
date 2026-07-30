@@ -260,6 +260,38 @@ describe("HR Leave requests", () => {
   });
 });
 
+// ── Public holidays: duplicate prevention ───────────────────────────────────────
+// PublicHoliday previously had no unique constraint, so repeated "Load Kenya
+// Defaults" clicks (or any repeat create) silently piled up unlimited
+// duplicate rows for the same holiday.
+
+describe("HR Public Holidays — duplicate prevention", () => {
+  test("creating the same holiday (name+date+scope) twice is rejected with 409", async () => {
+    const first = await request(app)
+      .post("/api/v1/hr/holidays")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId)
+      .send({ name: "Dedup Test Holiday", date: "2026-12-26", isRecurring: true });
+    expect(first.status).toBe(201);
+
+    const dup = await request(app)
+      .post("/api/v1/hr/holidays")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId)
+      .send({ name: "Dedup Test Holiday", date: "2026-12-26", isRecurring: true });
+    expect(dup.status).toBe(409);
+  });
+
+  test("a different date for the same holiday name is not treated as a duplicate", async () => {
+    const res = await request(app)
+      .post("/api/v1/hr/holidays")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId)
+      .send({ name: "Dedup Test Holiday", date: "2027-12-26", isRecurring: false });
+    expect(res.status).toBe(201);
+  });
+});
+
 // ── Leave day calculation: holidays & weekends ─────────────────────────────────
 
 describe("HR Leave day calculation — holidays and weekends", () => {
@@ -407,6 +439,51 @@ describe("HR Leave day calculation — holidays and weekends", () => {
       expect(res.status).toBe(201);
       expect(res.body.data.days).toBe(0.5);
     }
+  });
+
+  // 2026-09-26 is a Saturday, and is outside every date range used elsewhere
+  // in this describe block, so it's free of overlap with prior requests.
+  const saturdayDate = "2026-09-26";
+
+  afterAll(async () => {
+    // Reset so this doesn't leak into other describe blocks in this file.
+    await request(app)
+      .put("/api/v1/settings/config/workdays")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId)
+      .send({ nonWorkingDays: [0, 6] });
+  });
+
+  test("Saturday is excluded by default (station has no non-working-days override)", async () => {
+    if (!employeeId) return;
+    const res = await request(app)
+      .post("/api/v1/hr/leaves")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId)
+      .send({ employeeId, leaveTypeId: excludingLeaveTypeId, startDate: saturdayDate, endDate: saturdayDate, reason: "Saturday check (default)" });
+
+    expect(res.status).toBe(422);
+    expect(res.body.message).toMatch(/no working days/i);
+  });
+
+  test("configuring the station to make Saturday a working day counts it toward leave days", async () => {
+    if (!employeeId) return;
+
+    const cfgRes = await request(app)
+      .put("/api/v1/settings/config/workdays")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .set("x-station-id", stationId)
+      .send({ nonWorkingDays: [0] }); // only Sunday off now
+    expect(cfgRes.status).toBe(200);
+
+    const res = await request(app)
+      .post("/api/v1/hr/leaves")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .set("x-station-id", stationId)
+      .send({ employeeId, leaveTypeId: excludingLeaveTypeId, startDate: saturdayDate, endDate: saturdayDate, reason: "Saturday check (working day)" });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.days).toBe(1);
   });
 });
 

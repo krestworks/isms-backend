@@ -12,6 +12,7 @@ const {
   updateMyAccount,
   updateProfile,
   changePassword,
+  verifyCurrentPassword,
   requestPasswordReset,
   confirmPasswordReset,
   switchRole,
@@ -25,6 +26,7 @@ const {
   listSessions,
   listAllSessions,
   revokeSession,
+  checkSession,
 } = require("../controllers/authController");
 const {
   loginRules,
@@ -85,6 +87,7 @@ router.get( "/my-account",        authenticate,                                 
 router.put( "/my-account",        authenticate,                                   updateMyAccount);
 router.put( "/profile",           authenticate,                                   updateProfile);
 router.put( "/change-password",   authenticate,  changePasswordRules, validate,  changePassword);
+router.post("/password/verify",   authenticate,                                   verifyCurrentPassword);
 router.put( "/switch-role",       authenticate,  switchRoleRules,     validate,  switchRole);
 
 // Quick-unlock PIN — POS lock-screen (see project memory: session-management ideas)
@@ -96,5 +99,6 @@ router.post( "/pin/verify",       authenticate,                                 
 router.get(   "/sessions",        authenticate,                                   listSessions);
 router.get(   "/sessions/all",    authenticate,                                   listAllSessions);
 router.delete("/sessions/:id",    authenticate,                                   revokeSession);
+router.get(   "/session/check",   authenticate,                                   checkSession);
 
 module.exports = router;

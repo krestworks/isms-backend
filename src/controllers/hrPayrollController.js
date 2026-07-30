@@ -564,9 +564,6 @@ async function sendPayslip(req, res, next) {
     const payslipHtml = buildPayslipBodyHtml({ rec, emp, name, employerKraPin });
 
     const result = await sendPayslipEmail({ to, name, month: rec.month, payslipHtml });
-    if (result.dev) {
-      return res.json({ success: true, message: `[DEV] Payslip email logged to console for ${to}`, dev: true });
-    }
     if (!result.sent) {
       return res.status(500).json({ success: false, message: result.reason || "Failed to send email" });
     }
@@ -854,7 +851,7 @@ async function bulkSendPayslips(req, res, next) {
 
       try {
         const result = await sendPayslipEmail({ to, name, month: rec.month, payslipHtml });
-        if (result.sent || result.dev) sent++;
+        if (result.sent) sent++;
         else { failed++; errors.push(`${name}: ${result.reason || "send failed"}`); }
       } catch (e) {
         failed++;

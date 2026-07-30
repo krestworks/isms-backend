@@ -8,6 +8,15 @@
  * that role.
  */
 
+jest.mock("../src/services/emailService", () => ({
+  sendInviteEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendPasswordResetEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendPayslipEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendInvoiceEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendEmailVerificationEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendLoginOtpEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+}));
+
 const { app, request, resetTestDb } = require("./helpers");
 
 let adminToken;
@@ -262,12 +271,19 @@ describe("LPG orders", () => {
     expect(res.body.data.length).toBeGreaterThanOrEqual(1);
   });
 
-  test("Manager progresses the order to delivered", async () => {
+  test("Manager progresses the order to delivered — converts into a sale once cylinder stock exists", async () => {
+    // Delivery now checks real cylinder availability (the stock constraint moved
+    // from order-creation time to delivery time), so seed enough stock first.
+    for (let i = 0; i < 3; i++) {
+      await api(managerToken).post("/api/v1/lpg/cylinders").send({ serialNo: `ORDER-DELIVER-${Date.now()}-${i}`, size: "13kg" });
+    }
+
     const res = await api(managerToken).put(`/api/v1/lpg/orders/${orderId}`).send({
       orderStatus: "delivered", paymentStatus: "paid",
     });
     expect(res.status).toBe(200);
     expect(res.body.data.orderStatus).toBe("delivered");
+    expect(res.body.data.saleId).toBeTruthy();
   });
 
   test("Attendant cannot create an order (403)", async () => {
@@ -319,7 +335,7 @@ describe("LPG invoices", () => {
     expect(res.body.data.paymentStatus).toBe("paid");
   });
 
-  test("Manager emails the invoice (dev mode logs, does not error)", async () => {
+  test("Manager emails the invoice", async () => {
     const res = await api(managerToken).post(`/api/v1/lpg/invoices/${invoiceId}/email`).send({ email: "client@example.com" });
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);

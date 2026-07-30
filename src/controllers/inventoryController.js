@@ -1,6 +1,7 @@
 "use strict";
 const prisma = require("../config/prisma");
 const { hasPermission } = require("../services/permissionService");
+const { canAccessStation } = require("../middleware/station");
 const inventorySync = require("../services/inventorySyncService");
 
 const ok  = (res, data, status = 200, meta) =>
@@ -72,6 +73,9 @@ exports.createSupplier = async (req, res) => {
 
 exports.updateSupplier = async (req, res) => {
   try {
+    const existing = await prisma.supplier.findUnique({ where: { id: req.params.id } });
+    if (!existing) return err(res, "Supplier not found", 404);
+    if (!await canAccessStation(req, existing.stationId)) return err(res, "Access denied", 403);
     const { name, contactName, phone, email, address, category, taxPin, bankDetails, paymentTerms, status, notes } = req.body;
     const data = await prisma.supplier.update({
       where: { id: req.params.id },
@@ -131,6 +135,7 @@ exports.getItem = async (req, res) => {
   try {
     const item = await prisma.inventoryItem.findUnique({ where: { id: req.params.id } });
     if (!item) return err(res, "Item not found", 404);
+    if (!await canAccessStation(req, item.stationId)) return err(res, "Access denied", 403);
     ok(res, item);
   } catch (e) { err(res, e.message, 500); }
 };
@@ -163,6 +168,9 @@ exports.createItem = async (req, res) => {
 
 exports.updateItem = async (req, res) => {
   try {
+    const existingItem = await prisma.inventoryItem.findUnique({ where: { id: req.params.id } });
+    if (!existingItem) return err(res, "Item not found", 404);
+    if (!await canAccessStation(req, existingItem.stationId)) return err(res, "Access denied", 403);
     const { category, name, sku, barcode, unit, description,
       currentQty, reorderLevel, reorderQty, costPrice, sellingPrice,
       supplierId, location, expiryDate, status, imageUrl } = req.body;
@@ -197,6 +205,7 @@ exports.adjustStock = async (req, res) => {
     const { type = "adjustment", qty, notes, reference } = req.body;
     const item = await prisma.inventoryItem.findUnique({ where: { id: req.params.id } });
     if (!item) return err(res, "Item not found", 404);
+    if (!await canAccessStation(req, item.stationId)) return err(res, "Access denied", 403);
 
     const delta   = type === "issue" || type === "transfer_out" ? -Math.abs(+qty) : +Math.abs(+qty);
     const newQty  = Math.max(0, item.currentQty + delta);
@@ -302,6 +311,7 @@ exports.getPO = async (req, res) => {
       include: { supplier: true, items: true, receipts: { include: { items: true } } },
     });
     if (!po) return err(res, "Purchase order not found", 404);
+    if (!await canAccessStation(req, po.stationId)) return err(res, "Access denied", 403);
     ok(res, po);
   } catch (e) { err(res, e.message, 500); }
 };
@@ -349,6 +359,9 @@ exports.createPO = async (req, res) => {
 
 exports.updatePO = async (req, res) => {
   try {
+    const existingPO = await prisma.purchaseOrder.findUnique({ where: { id: req.params.id } });
+    if (!existingPO) return err(res, "Purchase order not found", 404);
+    if (!await canAccessStation(req, existingPO.stationId)) return err(res, "Access denied", 403);
     const { status, paymentStatus, paidAmount, supplierName, expectedDate, notes } = req.body;
     const data = await prisma.purchaseOrder.update({
       where: { id: req.params.id },
@@ -453,6 +466,7 @@ exports.postGRN = async (req, res) => {
       include: { items: true },
     });
     if (!grn) return err(res, "GRN not found", 404);
+    if (!await canAccessStation(req, grn.stationId)) return err(res, "Access denied", 403);
     if (grn.status === "posted") return err(res, "GRN already posted", 409);
 
     const touchedItemIds = [];

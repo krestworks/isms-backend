@@ -4,9 +4,32 @@
  * password reset, role-switching, rate-limiting stubs, and error paths.
  */
 
+// Real send functions hit the network — mock them so tests capture the raw
+// token/OTP that was handed to the mail/SMS provider instead of relying on
+// the API echoing it back (that echo path no longer exists in production).
+jest.mock("../src/services/emailService", () => ({
+  sendInviteEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendPasswordResetEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendPayslipEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendInvoiceEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendEmailVerificationEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+  sendLoginOtpEmail: jest.fn().mockResolvedValue({ sent: true, messageId: "mock" }),
+}));
+jest.mock("../src/services/smsService", () => ({
+  sendSMS: jest.fn().mockResolvedValue({ sent: true }),
+}));
+
 const { app, request, resetTestDb } = require("./helpers");
 const { PrismaClient } = require("@prisma/client");
+const emailService = require("../src/services/emailService");
+const { sendSMS } = require("../src/services/smsService");
 const prisma = new PrismaClient();
+
+/** Raw arg passed to the most recent call of a mocked send function (0-indexed). */
+function lastArg(mockFn, argIndex) {
+  const calls = mockFn.mock.calls;
+  return calls.length ? calls[calls.length - 1][argIndex] : undefined;
+}
 
 beforeAll(async () => {
   await resetTestDb();
@@ -280,6 +303,77 @@ describe("PUT /api/v1/auth/change-password", () => {
   });
 });
 
+// ── 6b. Re-authentication (confirm current password) ───────────────────────────
+// Used by sensitive UI actions (e.g. business account activate/suspend/
+// deactivate) that need proof-of-presence beyond just holding a valid session.
+
+describe("POST /api/v1/auth/password/verify", () => {
+  test("returns 200 for the correct current password", async () => {
+    const loginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "admin@isms.co.ke", password: "Admin@1234" });
+    const token = loginRes.body.data.accessToken;
+
+    const res = await request(app)
+      .post("/api/v1/auth/password/verify")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ password: "Admin@1234" });
+    expect(res.status).toBe(200);
+  });
+
+  test("returns 403 for the wrong password (not 401 — must not look like a dead session)", async () => {
+    const loginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "admin@isms.co.ke", password: "Admin@1234" });
+    const token = loginRes.body.data.accessToken;
+
+    const res = await request(app)
+      .post("/api/v1/auth/password/verify")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ password: "WrongPassword1" });
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe("INCORRECT_PASSWORD");
+  });
+
+  test("returns 422 when no password is sent", async () => {
+    const loginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "admin@isms.co.ke", password: "Admin@1234" });
+    const token = loginRes.body.data.accessToken;
+
+    const res = await request(app)
+      .post("/api/v1/auth/password/verify")
+      .set("Authorization", `Bearer ${token}`)
+      .send({});
+    expect(res.status).toBe(422);
+  });
+
+  test("returns 401 without a valid session", async () => {
+    const res = await request(app)
+      .post("/api/v1/auth/password/verify")
+      .send({ password: "Admin@1234" });
+    expect(res.status).toBe(401);
+  });
+
+  test("a wrong-password attempt does not kill the session — the same token still works afterward", async () => {
+    const loginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "admin@isms.co.ke", password: "Admin@1234" });
+    const token = loginRes.body.data.accessToken;
+
+    const wrong = await request(app)
+      .post("/api/v1/auth/password/verify")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ password: "WrongPassword1" });
+    expect(wrong.status).toBe(403);
+
+    const stillWorks = await request(app)
+      .get("/api/v1/auth/me")
+      .set("Authorization", `Bearer ${token}`);
+    expect(stillWorks.status).toBe(200);
+  });
+});
+
 // ── 7. Invite flow ────────────────────────────────────────────────────────────
 
 describe("Invite activation flow", () => {
@@ -304,7 +398,8 @@ describe("Invite activation flow", () => {
       });
 
     expect(createRes.status).toBe(201);
-    inviteToken = createRes.body.dev_invite_link?.split("token=")[1];
+    const created = await prisma.user.findUnique({ where: { email: "invite.test@isms.co.ke" } });
+    inviteToken = created.inviteToken;
   });
 
   test("GET /auth/invite/:token returns user info for valid token", async () => {
@@ -397,8 +492,9 @@ describe("Standalone email verification flow", () => {
         activeRole: "Employee",
       });
     expect(createRes.status).toBe(201);
-    expect(createRes.body.dev_verify_link).toBeDefined();
-    verifyToken = createRes.body.dev_verify_link.split("token=")[1];
+    expect(emailService.sendEmailVerificationEmail).toHaveBeenCalled();
+    verifyToken = lastArg(emailService.sendEmailVerificationEmail, 2);
+    expect(verifyToken).toBeDefined();
 
     const loginRes = await request(app)
       .post("/api/v1/auth/login")
@@ -407,23 +503,24 @@ describe("Standalone email verification flow", () => {
     expect(loginRes.body.code).toBe("EMAIL_NOT_VERIFIED");
   });
 
-  test("POST /verify-email/resend issues a fresh token (dev mode logs it)", async () => {
+  test("POST /verify-email/resend issues a fresh token and re-sends the verification email", async () => {
     const res = await request(app)
       .post("/api/v1/auth/verify-email/resend")
       .send({ email: "directpw.test@isms.co.ke" });
     expect(res.status).toBe(200);
-    expect(res.body.dev_email).toBeDefined();
     // Resending issues a fresh token and invalidates the one from creation —
     // capture it so the "verify with the real token" test below uses a live one.
-    verifyToken = res.body.dev_email.link.split("token=")[1];
+    verifyToken = lastArg(emailService.sendEmailVerificationEmail, 2);
+    expect(verifyToken).toBeDefined();
   });
 
   test("POST /verify-email/resend for an unknown or already-verified email still returns 200 (no enumeration)", async () => {
+    const callsBefore = emailService.sendEmailVerificationEmail.mock.calls.length;
     const res = await request(app)
       .post("/api/v1/auth/verify-email/resend")
       .send({ email: "nobody-at-all@isms.co.ke" });
     expect(res.status).toBe(200);
-    expect(res.body.dev_email).toBeUndefined();
+    expect(emailService.sendEmailVerificationEmail.mock.calls.length).toBe(callsBefore);
   });
 
   test("POST /verify-email with a bogus token is rejected", async () => {
@@ -499,8 +596,9 @@ describe("Login OTP flow", () => {
     expect(res.status).toBe(200);
     expect(res.body.requiresOtp).toBe(true);
     expect(res.body.data.otpChallenge).toBeDefined();
-    expect(res.body.data.dev_otp).toMatch(/^\d{6}$/);
     expect(res.body.data.accessToken).toBeUndefined();
+    expect(emailService.sendLoginOtpEmail).toHaveBeenCalled();
+    expect(lastArg(emailService.sendLoginOtpEmail, 2)).toMatch(/^\d{6}$/);
   });
 
   test("wrong OTP is rejected", async () => {
@@ -519,7 +617,8 @@ describe("Login OTP flow", () => {
     const loginRes = await request(app)
       .post("/api/v1/auth/login")
       .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
-    const { otpChallenge, dev_otp } = loginRes.body.data;
+    const { otpChallenge } = loginRes.body.data;
+    const dev_otp = lastArg(emailService.sendLoginOtpEmail, 2);
 
     const res = await request(app)
       .post("/api/v1/auth/login/otp")
@@ -533,13 +632,30 @@ describe("Login OTP flow", () => {
     const loginRes = await request(app)
       .post("/api/v1/auth/login")
       .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
-    const { otpChallenge, dev_otp } = loginRes.body.data;
+    const { otpChallenge } = loginRes.body.data;
+    const dev_otp = lastArg(emailService.sendLoginOtpEmail, 2);
 
     const first = await request(app).post("/api/v1/auth/login/otp").send({ otpChallenge, otp: dev_otp });
     expect(first.status).toBe(200);
 
     const replay = await request(app).post("/api/v1/auth/login/otp").send({ otpChallenge, otp: dev_otp });
     expect(replay.status).toBe(401);
+  });
+
+  test("the OTP challenge token cannot be used as a real Bearer access token (bypassing OTP)", async () => {
+    // The challenge is handed to the client before OTP is verified — it must
+    // never work as a substitute for a real access token on a normal API route,
+    // or the entire OTP requirement would be bypassable by just reusing it.
+    const loginRes = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+    const { otpChallenge } = loginRes.body.data;
+    expect(otpChallenge).toBeDefined();
+
+    const res = await request(app)
+      .get("/api/v1/auth/me")
+      .set("Authorization", `Bearer ${otpChallenge}`);
+    expect(res.status).toBe(401);
   });
 
   test("once turned back off, login for that role returns tokens directly again", async () => {
@@ -556,17 +672,19 @@ describe("Login OTP flow", () => {
     expect(res.body.data.accessToken).toBeDefined();
   });
 
-  test("login OTP is delivered by email, not SMS — dev_email present, dev_sms absent", async () => {
+  test("login OTP is delivered by email, not SMS", async () => {
     await request(app)
       .put(`/api/v1/permissions/roles/${attendantRoleId}`)
       .set("Authorization", `Bearer ${adminToken}`)
       .send({ requiresOtpLogin: true });
 
+    const smsCallsBefore = sendSMS.mock.calls.length;
     const res = await request(app)
       .post("/api/v1/auth/login")
       .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
-    expect(res.body.data.dev_email).toBeDefined();
-    expect(res.body.data.dev_sms).toBeUndefined();
+    expect(res.body.requiresOtp).toBe(true);
+    expect(lastArg(emailService.sendLoginOtpEmail, 2)).toMatch(/^\d{6}$/);
+    expect(sendSMS.mock.calls.length).toBe(smsCallsBefore);
 
     await request(app)
       .put(`/api/v1/permissions/roles/${attendantRoleId}`)
@@ -609,7 +727,8 @@ describe("Trusted device — skips login OTP", () => {
     const loginRes = await agent
       .post("/api/v1/auth/login")
       .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
-    const { otpChallenge, dev_otp } = loginRes.body.data;
+    const { otpChallenge } = loginRes.body.data;
+    const dev_otp = lastArg(emailService.sendLoginOtpEmail, 2);
 
     const otpRes = await agent
       .post("/api/v1/auth/login/otp")
@@ -684,7 +803,10 @@ describe("Quick-unlock PIN", () => {
       .post("/api/v1/auth/pin/verify")
       .set("Authorization", `Bearer ${token}`)
       .send({ pin: "0000" });
-    expect(wrong.status).toBe(401);
+    // 403, not 401 — a wrong PIN must not look like a dead/expired session to
+    // the frontend's generic API client (see authController.verifyPin).
+    expect(wrong.status).toBe(403);
+    expect(wrong.body.code).toBe("INCORRECT_PIN");
 
     const right = await request(app)
       .post("/api/v1/auth/pin/verify")
@@ -809,6 +931,39 @@ describe("Active sessions & force logout", () => {
       .set("Cookie", targetCookie);
     expect(refreshRes.status).toBe(401);
   });
+
+  test("GET /auth/session/check detects a revoked session immediately, even with a still-valid access token", async () => {
+    const agent = request.agent(app);
+    const loginRes = await agent
+      .post("/api/v1/auth/login")
+      .send({ email: "attendant@isms.co.ke", password: "Attend@1234" });
+    const { accessToken } = loginRes.body.data;
+
+    const okRes = await agent
+      .get("/api/v1/auth/session/check")
+      .set("Authorization", `Bearer ${accessToken}`);
+    expect(okRes.status).toBe(200);
+
+    const sessions = await agent
+      .get("/api/v1/auth/sessions")
+      .set("Authorization", `Bearer ${accessToken}`);
+    const sessionId = sessions.body.data[0].id;
+
+    const managerLogin = await request(app)
+      .post("/api/v1/auth/login")
+      .send({ email: "manager@isms.co.ke", password: "Manager@1234" });
+    await request(app)
+      .delete(`/api/v1/auth/sessions/${sessionId}`)
+      .set("Authorization", `Bearer ${managerLogin.body.data.accessToken}`);
+
+    // The access token itself is still cryptographically valid and unexpired —
+    // only the underlying session was revoked — so this must still catch it.
+    const revokedRes = await agent
+      .get("/api/v1/auth/session/check")
+      .set("Authorization", `Bearer ${accessToken}`);
+    expect(revokedRes.status).toBe(401);
+    expect(revokedRes.body.code).toBe("SESSION_REVOKED");
+  });
 });
 
 // ── 7g. Refresh-token rotation: reuse grace window & absolute session cap ──────
@@ -892,14 +1047,14 @@ describe("Password reset flow", () => {
     expect(res.body.success).toBe(true);
   });
 
-  test("POST /password/reset returns dev_otp in dev mode for real user", async () => {
+  test("POST /password/reset sends a 6-digit OTP via SMS for a real user", async () => {
     const res = await request(app)
       .post("/api/v1/auth/password/reset")
       .send({ email: "manager@isms.co.ke" });
 
     expect(res.status).toBe(200);
-    // In dev mode (no AT_API_KEY) the OTP is returned
-    expect(res.body.dev_otp).toMatch(/^\d{6}$/);
+    const smsBody = lastArg(sendSMS, 1);
+    expect(smsBody).toMatch(/\d{6}/);
   });
 
   test("POST /password/confirm returns 400 for invalid OTP", async () => {
