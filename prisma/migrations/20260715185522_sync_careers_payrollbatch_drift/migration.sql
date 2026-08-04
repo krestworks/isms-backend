@@ -1,11 +1,11 @@
 -- AlterTable
-ALTER TABLE `account` ADD COLUMN `slug` VARCHAR(191) NULL;
+ALTER TABLE `Account` ADD COLUMN `slug` VARCHAR(191) NULL;
 
 -- AlterTable
-ALTER TABLE `payroll` ADD COLUMN `batchId` VARCHAR(191) NULL;
+ALTER TABLE `Payroll` ADD COLUMN `batchId` VARCHAR(191) NULL;
 
 -- CreateTable
-CREATE TABLE `careersapikey` (
+CREATE TABLE `CareersApiKey` (
     `id` VARCHAR(191) NOT NULL,
     `accountId` VARCHAR(191) NOT NULL,
     `name` VARCHAR(191) NOT NULL,
@@ -23,7 +23,7 @@ CREATE TABLE `careersapikey` (
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
 -- CreateTable
-CREATE TABLE `payrollbatch` (
+CREATE TABLE `PayrollBatch` (
     `id` VARCHAR(191) NOT NULL,
     `stationId` VARCHAR(191) NULL,
     `month` VARCHAR(191) NOT NULL,
@@ -40,14 +40,14 @@ CREATE TABLE `payrollbatch` (
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
 -- CreateIndex
-CREATE UNIQUE INDEX `Account_slug_key` ON `account`(`slug` ASC);
+CREATE UNIQUE INDEX `Account_slug_key` ON `Account`(`slug` ASC);
 
 -- CreateIndex
-CREATE INDEX `Payroll_batchId_idx` ON `payroll`(`batchId` ASC);
+CREATE INDEX `Payroll_batchId_idx` ON `Payroll`(`batchId` ASC);
 
 -- AddForeignKey
-ALTER TABLE `careersapikey` ADD CONSTRAINT `CareersApiKey_accountId_fkey` FOREIGN KEY (`accountId`) REFERENCES `account`(`id`) ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE `CareersApiKey` ADD CONSTRAINT `CareersApiKey_accountId_fkey` FOREIGN KEY (`accountId`) REFERENCES `Account`(`id`) ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE `payroll` ADD CONSTRAINT `Payroll_batchId_fkey` FOREIGN KEY (`batchId`) REFERENCES `payrollbatch`(`id`) ON DELETE SET NULL ON UPDATE CASCADE;
+ALTER TABLE `Payroll` ADD CONSTRAINT `Payroll_batchId_fkey` FOREIGN KEY (`batchId`) REFERENCES `PayrollBatch`(`id`) ON DELETE SET NULL ON UPDATE CASCADE;
 

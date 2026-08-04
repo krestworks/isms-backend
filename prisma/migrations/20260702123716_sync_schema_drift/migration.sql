@@ -1,8 +1,8 @@
 -- AlterTable
-ALTER TABLE `bizbusiness` ADD COLUMN `kraPin` VARCHAR(191) NULL;
+ALTER TABLE `BizBusiness` ADD COLUMN `kraPin` VARCHAR(191) NULL;
 
 -- AlterTable
-ALTER TABLE `employee` ADD COLUMN `workModules` TEXT NULL;
+ALTER TABLE `Employee` ADD COLUMN `workModules` TEXT NULL;
 
 -- CreateTable
 CREATE TABLE `FuelPump` (

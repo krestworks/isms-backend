@@ -1,5 +1,5 @@
 -- AlterTable
-ALTER TABLE `account` ADD COLUMN `address` VARCHAR(191) NULL,
+ALTER TABLE `Account` ADD COLUMN `address` VARCHAR(191) NULL,
     ADD COLUMN `country` VARCHAR(191) NULL DEFAULT 'Kenya',
     ADD COLUMN `logo` LONGTEXT NULL,
     ADD COLUMN `tagline` VARCHAR(191) NULL,

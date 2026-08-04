@@ -1,2 +1,2 @@
 -- AlterTable
-ALTER TABLE `disciplinaryrecord` ADD COLUMN `caseRef` VARCHAR(191) NULL;
+ALTER TABLE `DisciplinaryRecord` ADD COLUMN `caseRef` VARCHAR(191) NULL;

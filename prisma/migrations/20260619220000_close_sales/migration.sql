@@ -1,23 +1,23 @@
 -- DropForeignKey
-ALTER TABLE `goodsreceipt` DROP FOREIGN KEY `GoodsReceipt_poId_fkey`;
+ALTER TABLE `GoodsReceipt` DROP FOREIGN KEY `GoodsReceipt_poId_fkey`;
 
 -- DropForeignKey
-ALTER TABLE `goodsreceiptitem` DROP FOREIGN KEY `GoodsReceiptItem_grnId_fkey`;
+ALTER TABLE `GoodsReceiptItem` DROP FOREIGN KEY `GoodsReceiptItem_grnId_fkey`;
 
 -- DropForeignKey
-ALTER TABLE `goodsreceiptitem` DROP FOREIGN KEY `GoodsReceiptItem_itemId_fkey`;
+ALTER TABLE `GoodsReceiptItem` DROP FOREIGN KEY `GoodsReceiptItem_itemId_fkey`;
 
 -- DropForeignKey
-ALTER TABLE `purchaseorder` DROP FOREIGN KEY `PurchaseOrder_supplierId_fkey`;
+ALTER TABLE `PurchaseOrder` DROP FOREIGN KEY `PurchaseOrder_supplierId_fkey`;
 
 -- DropForeignKey
-ALTER TABLE `purchaseorderitem` DROP FOREIGN KEY `PurchaseOrderItem_itemId_fkey`;
+ALTER TABLE `PurchaseOrderItem` DROP FOREIGN KEY `PurchaseOrderItem_itemId_fkey`;
 
 -- DropForeignKey
-ALTER TABLE `purchaseorderitem` DROP FOREIGN KEY `PurchaseOrderItem_poId_fkey`;
+ALTER TABLE `PurchaseOrderItem` DROP FOREIGN KEY `PurchaseOrderItem_poId_fkey`;
 
 -- DropForeignKey
-ALTER TABLE `stockmovement` DROP FOREIGN KEY `StockMovement_itemId_fkey`;
+ALTER TABLE `StockMovement` DROP FOREIGN KEY `StockMovement_itemId_fkey`;
 
 -- DropIndex
 DROP INDEX `GoodsReceipt_poId_fkey` ON `goodsreceipt`;

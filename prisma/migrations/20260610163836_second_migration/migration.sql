@@ -6,7 +6,7 @@
 
 */
 -- AlterTable
-ALTER TABLE `disciplinaryrecord` DROP COLUMN `type`,
+ALTER TABLE `DisciplinaryRecord` DROP COLUMN `type`,
     ADD COLUMN `appeal` TEXT NULL,
     ADD COLUMN `category` VARCHAR(191) NOT NULL DEFAULT 'Misconduct',
     ADD COLUMN `hearingDate` DATETIME(3) NULL,

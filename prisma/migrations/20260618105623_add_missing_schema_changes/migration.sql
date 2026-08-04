@@ -1,8 +1,8 @@
 -- AlterTable
-ALTER TABLE `bizproduct` ADD COLUMN `imageUrl` TEXT NULL;
+ALTER TABLE `BizProduct` ADD COLUMN `imageUrl` TEXT NULL;
 
 -- AlterTable
-ALTER TABLE `leavetype` ADD COLUMN `accrualType` VARCHAR(191) NOT NULL DEFAULT 'annual',
+ALTER TABLE `LeaveType` ADD COLUMN `accrualType` VARCHAR(191) NOT NULL DEFAULT 'annual',
     ADD COLUMN `carryOver` BOOLEAN NOT NULL DEFAULT false,
     ADD COLUMN `carryOverMax` INTEGER NOT NULL DEFAULT 0,
     ADD COLUMN `excludeHolidays` BOOLEAN NOT NULL DEFAULT true,
@@ -13,10 +13,10 @@ ALTER TABLE `leavetype` ADD COLUMN `accrualType` VARCHAR(191) NOT NULL DEFAULT '
     ADD COLUMN `noticeDays` INTEGER NOT NULL DEFAULT 0;
 
 -- AlterTable
-ALTER TABLE `station` ADD COLUMN `accountId` VARCHAR(191) NULL;
+ALTER TABLE `Station` ADD COLUMN `accountId` VARCHAR(191) NULL;
 
 -- AlterTable
-ALTER TABLE `user` ADD COLUMN `accountId` VARCHAR(191) NULL,
+ALTER TABLE `User` ADD COLUMN `accountId` VARCHAR(191) NULL,
     ADD COLUMN `inviteToken` VARCHAR(191) NULL,
     ADD COLUMN `inviteTokenExpiry` DATETIME(3) NULL,
     MODIFY `password` VARCHAR(191) NOT NULL DEFAULT '';
