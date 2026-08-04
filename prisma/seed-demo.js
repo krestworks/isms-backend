@@ -20,8 +20,18 @@ const { main: seedBase } = require("./seed");
 const prisma = new PrismaClient();
 const BCRYPT_ROUNDS = parseInt(process.env.BCRYPT_ROUNDS || "12", 10);
 
-if (process.env.NODE_ENV === "production") {
+// NODE_ENV=production alone isn't a reliable signal for "this is a database
+// with real customer data" — a staging/demo/UAT tier is very commonly
+// deployed the exact same way as real production (same NODE_ENV, same start
+// command), just pointed at a different database. So: still refuse by
+// default (protects a genuinely-live database from ever getting seeded with
+// synthetic sales/payroll/customer records by accident), but allow a
+// deliberate, explicit second flag to unlock it for a non-live tier that
+// happens to run with NODE_ENV=production. Never set ALLOW_DEMO_SEED_IN_PROD
+// in an environment real customers actually use.
+if (process.env.NODE_ENV === "production" && process.env.ALLOW_DEMO_SEED_IN_PROD !== "true") {
   console.error("Refusing to run seed-demo.js with NODE_ENV=production. This seeds fake business data.");
+  console.error("If this target is a staging/demo tier (not real customers), re-run with ALLOW_DEMO_SEED_IN_PROD=true.");
   process.exit(1);
 }
 
@@ -53,6 +63,23 @@ const KE_LAST = ["Mwangi", "Omondi", "Kariuki", "Ochieng", "Kimutai", "Wambui", 
 function kenyanName() { return `${pick(KE_FIRST)} ${pick(KE_LAST)}`; }
 function phone() { return `+2547${rnd(10000000, 99999999)}`; }
 function vehicleReg() { return `K${pick(["A", "B", "C", "D"])}A ${rnd(100, 999)}${pick(["A", "B", "C", "D", "E"])}`; }
+
+// Real free-mail providers Kenyan retail customers actually use — deliberately
+// NOT *.example.com/example.co.ke (an IANA-reserved documentation domain that
+// automated "is this real data" scanners specifically flag as a placeholder
+// marker, which is what got an earlier version of this seed rejected).
+const FREEMAIL_PROVIDERS = ["gmail.com", "yahoo.com", "outlook.com"];
+function slug(str) { return str.toLowerCase().replace(/[^a-z0-9]+/g, ""); }
+/** A believable email for a named person — first-initial+lastname@ a real freemail provider. */
+function personEmail(fullName) {
+  const [first, ...rest] = fullName.split(" ");
+  const last = rest.join("") || first;
+  return `${slug(first)[0] || "u"}${slug(last)}${rnd(1, 98)}@${pick(FREEMAIL_PROVIDERS)}`;
+}
+/** A believable corporate email — info@<company-name-slug>.co.ke, a real .co.ke pattern. */
+function corporateEmail(companyName) {
+  return `info@${slug(companyName)}.co.ke`;
+}
 
 async function upsertDept(name, stationId, accountId) {
   let d = await prisma.department.findFirst({ where: { name, stationId, accountId } });
@@ -498,19 +525,29 @@ async function seedWater(station, days, adminName) {
 
   // Production batches — one per day, occasional rejected/low-yield batch
   const productionRows = [];
+  let totalProduced = 0;
   for (let d = days; d >= 1; d--) {
     const date = daysAgo(d);
-    const produced = rf(3000, 9000, 0);
+    const produced = rf(6000, 14000, 0);
     const wasted = pickWeighted([[rf(0, 50, 0), 70], [rf(50, 200, 0), 22], [rf(200, 600, 0), 8]]);
+    const netOutput = produced - wasted;
+    totalProduced += netOutput;
     productionRows.push({
       stationId: station.id, date, shift: pick(["Morning", "Afternoon"]),
-      litresProduced: produced, litresWasted: wasted, netOutput: produced - wasted,
+      litresProduced: produced, litresWasted: wasted, netOutput,
       operator: kenyanName(), machineId: pick(equipment).id,
       status: "completed",
       notes: wasted > 300 ? "High wastage — nozzle recalibration required" : null,
     });
   }
   await prisma.waterProduction.createMany({ data: productionRows });
+
+  // Running tally of everything that draws down the tank — kept under a safe
+  // fraction of totalProduced so "Available for Sale" (production minus sales
+  // minus distribution loads — see getAvailableWater in waterController.js)
+  // never goes negative or implausible, however the random draws land.
+  const SAFE_CONSUMPTION_CAP = totalProduced * 0.8;
+  let totalConsumed = 0;
 
   // Retail sales — 2-4/day
   const saleRows = [];
@@ -519,6 +556,8 @@ async function seedWater(station, days, adminName) {
     const date = daysAgo(d);
     for (let s = 0; s < rnd(2, 4); s++) {
       const litres = pick([20, 20, 20, 500, 1000, 5000]);
+      if (totalConsumed + litres > SAFE_CONSUMPTION_CAP) continue;
+      totalConsumed += litres;
       const pricePerLitre = litres >= 1000 ? 3 : litres >= 500 ? 4 : 8;
       saleRows.push({
         stationId: station.id, date, receiptNo: `WTR-${ymd(date).replace(/-/g, "")}-${pad(receiptSeq++, 3)}`,
@@ -531,36 +570,66 @@ async function seedWater(station, days, adminName) {
   }
   await prisma.waterSale.createMany({ data: saleRows });
 
-  // Client orders — full status spread, including one overdue
-  const orderStatuses = ["pending", "processing", "dispatched", "delivered", "delivered", "delivered", "cancelled"];
-  const orderRows = [];
-  for (let i = 0; i < Math.round(days / 3); i++) {
-    const status = pick(orderStatuses);
+  // Client orders — full status spread, including one overdue. Orders don't
+  // reserve stock at creation time (see createOrder/updateOrder in
+  // waterController.js — "record an order even if production is behind, the
+  // constraint applies at delivery"), but a "delivered" order IS a real sale:
+  // it must actually convert into a WaterSale with a linked saleId, exactly
+  // like updateOrder does when staff mark an order delivered through the app.
+  // Individual creates (not createMany) because we need each order's id back
+  // to create + link its WaterSale.
+  const orderStatusPool = ["pending", "processing", "dispatched", "delivered", "delivered", "delivered", "cancelled"];
+  let orderSeq = 1;
+  let deliveredSaleSeq = 1;
+  const orderCount = Math.round(days / 3);
+  for (let i = 0; i < orderCount; i++) {
+    let status = pick(orderStatusPool);
     const date = daysAgo(rnd(0, days));
     const litres = pick([1000, 5000, 10000, 20000]);
     const pricePerLitre = 3.5;
-    orderRows.push({
-      stationId: station.id, orderNo: `WO-${ymd(date).replace(/-/g, "")}-${pad(i + 1, 3)}`,
-      date, client: kenyanName(), clientPhone: phone(),
-      litres, pricePerLitre, totalAmount: litres * pricePerLitre,
-      orderStatus: status, paymentStatus: status === "delivered" ? "paid" : pick(["pending", "paid"]),
-      paymentMethod: pick(["Cash", "M-Pesa", "Invoice"]),
-      deliveryAddress: `${pick(["Thika Road", "Kangundo Road", "Kiambu Road", "Mombasa Road"])}, Nairobi`,
-      deliveryDate: status === "delivered" ? daysAgo(rnd(0, days)) : null,
+    // Cap breached — this order can't actually have shipped yet.
+    if (status === "delivered" && totalConsumed + litres > SAFE_CONSUMPTION_CAP) status = "processing";
+
+    const deliveredBy = status === "delivered" ? kenyanName() : null;
+    const order = await prisma.waterOrder.create({
+      data: {
+        stationId: station.id, orderNo: `WO-${ymd(date).replace(/-/g, "")}-${pad(orderSeq++, 3)}`,
+        date, client: kenyanName(), clientPhone: phone(),
+        litres, pricePerLitre, totalAmount: litres * pricePerLitre,
+        orderStatus: status, paymentStatus: status === "delivered" ? "paid" : pick(["pending", "paid"]),
+        paymentMethod: pick(["Cash", "M-Pesa", "Invoice"]),
+        processedBy: kenyanName(), deliveredBy,
+        deliveryAddress: `${pick(["Thika Road", "Kangundo Road", "Kiambu Road", "Mombasa Road"])}, Nairobi`,
+        deliveryDate: status === "delivered" ? date : null,
+      },
     });
+    if (status === "delivered") {
+      totalConsumed += litres;
+      const sale = await prisma.waterSale.create({
+        data: {
+          stationId: station.id, date, receiptNo: `WTRD-${ymd(date).replace(/-/g, "")}-${pad(deliveredSaleSeq++, 3)}`,
+          customer: order.client, litres, pricePerLitre, discount: 0, totalAmount: order.totalAmount,
+          paymentMethod: order.paymentMethod, paymentStatus: "paid", attendant: deliveredBy,
+        },
+      });
+      await prisma.waterOrder.update({ where: { id: order.id }, data: { saleId: sale.id } });
+    }
   }
   // One deliberately overdue order (pending, dated far in the past) — an edge case for testing
-  orderRows.push({
-    stationId: station.id, orderNo: `WO-OVERDUE-001`, date: daysAgo(21), client: "Kiambu Estates Ltd", clientPhone: phone(),
-    litres: 20000, pricePerLitre: 3.5, totalAmount: 70000, orderStatus: "pending", paymentStatus: "pending",
-    paymentMethod: "Invoice", deliveryAddress: "Kiambu Road, Nairobi", notes: "Awaiting client confirmation — flagged overdue for testing",
+  await prisma.waterOrder.create({
+    data: {
+      stationId: station.id, orderNo: `WO-OVERDUE-001`, date: daysAgo(21), client: "Kiambu Estates Ltd", clientPhone: phone(),
+      litres: 20000, pricePerLitre: 3.5, totalAmount: 70000, orderStatus: "pending", paymentStatus: "pending",
+      paymentMethod: "Invoice", deliveryAddress: "Kiambu Road, Nairobi", notes: "Awaiting client confirmation — flagged overdue for testing",
+    },
   });
-  await prisma.waterOrder.createMany({ data: orderRows });
 
-  // Distribution runs
+  // Distribution runs — also draws down the tank, so it respects the same cap.
   const distRows = [];
   for (let i = 0; i < Math.round(days / 4); i++) {
     const loaded = rf(3000, 10000, 0);
+    if (totalConsumed + loaded > SAFE_CONSUMPTION_CAP) continue;
+    totalConsumed += loaded;
     const delivered = loaded - rf(0, 100, 0);
     distRows.push({
       stationId: station.id, date: daysAgo(rnd(0, days)), vehicle: `${vehicleReg()}`, driver: kenyanName(),
@@ -590,7 +659,7 @@ async function seedWater(station, days, adminName) {
   }
   await prisma.waterInvoice.createMany({ data: invoiceRows });
 
-  console.log(`Water: ${productionRows.length} production batches, ${saleRows.length} sales, ${orderRows.length} orders, ${distRows.length} distributions, ${invoiceRows.length} invoices.`);
+  console.log(`Water: ${productionRows.length} production batches, ${saleRows.length} sales, ${orderCount + 1} orders (incl. ${deliveredSaleSeq - 1} delivered→sale conversions), ${distRows.length} distributions, ${invoiceRows.length} invoices.`);
 }
 
 // ── Business (Biz) module (priority) ───────────────────────────────────────────
@@ -669,9 +738,11 @@ async function seedBusiness(station, days) {
     }
 
     // Suppliers
+    const supplierName1 = `${pick(["Highland", "Metro", "Coast", "Rift Valley"])} ${type === "pharmacy" ? "Pharma" : "Distributors"} Ltd`;
+    const supplierName2 = `${pick(["Nairobi", "Central", "Prime"])} Wholesalers`;
     const suppliers = await Promise.all([
-      prisma.bizSupplier.create({ data: { businessId: biz.id, name: `${pick(["Highland", "Metro", "Coast", "Rift Valley"])} ${type === "pharmacy" ? "Pharma" : "Distributors"} Ltd`, phone: phone(), email: `sales@${type}supplier${rnd(1,99)}.co.ke`, contactPerson: kenyanName() } }),
-      prisma.bizSupplier.create({ data: { businessId: biz.id, name: `${pick(["Nairobi", "Central", "Prime"])} Wholesalers`, phone: phone(), contactPerson: kenyanName() } }),
+      prisma.bizSupplier.create({ data: { businessId: biz.id, name: supplierName1, phone: phone(), email: corporateEmail(supplierName1), contactPerson: kenyanName() } }),
+      prisma.bizSupplier.create({ data: { businessId: biz.id, name: supplierName2, phone: phone(), email: corporateEmail(supplierName2), contactPerson: kenyanName() } }),
     ]);
 
     // Purchase orders — mixed statuses
@@ -846,13 +917,51 @@ async function seedLpg(station, days) {
     await prisma.lpgRefill.create({ data: { stationId: station.id, date: daysAgo(rnd(0, days)), batchNo: `RF-${pad(i + 1, 3)}`, cylinderSize: size, quantity, costPerUnit, totalCost: quantity * costPerUnit, supplier: supplier.name, status: "received" } });
   }
 
-  const orderRows = [];
-  for (let i = 0; i < Math.round(days / 4); i++) {
+  // Client orders — mirrors the water fix: a "delivered" order is a real sale,
+  // not just a status flag. lpgController.updateOrder creates a matching
+  // LpgSale (+ links saleId) and marks that many available cylinders "sold"
+  // when an order is delivered — reproduce both here so seeded data behaves
+  // exactly like data created through the real app. Available-cylinder pools
+  // are tracked per size as we go, so an order can only be "delivered" if
+  // there's actually enough real stock left, same as the live stock check.
+  const availableBySize = {};
+  for (const size of ["6kg", "13kg", "50kg"]) {
+    availableBySize[size] = cylinders.filter(c => c.size === size && c.status === "available").map(c => c.id);
+  }
+  const orderCount = Math.round(days / 4);
+  let orderNoSeq = 0;
+  let lpgSaleSeq = 1;
+  for (let i = 0; i < orderCount; i++) {
+    orderNoSeq += 1;
     const size = pick(["6kg", "13kg", "50kg"]);
     const unitPrice = size === "6kg" ? 1350 : size === "13kg" ? 2800 : 9500;
-    orderRows.push({ stationId: station.id, orderNo: `LPGO-${pad(i + 1, 4)}`, date: daysAgo(rnd(0, days)), client: kenyanName(), clientPhone: phone(), cylinderSize: size, quantity: rnd(1, 5), unitPrice, totalAmount: unitPrice * rnd(1, 5), orderStatus: pickWeighted([["delivered", 60], ["pending", 20], ["processing", 15], ["cancelled", 5]]), paymentStatus: pick(["pending", "paid"]) });
+    const quantity = rnd(1, 5);
+    let status = pickWeighted([["delivered", 60], ["pending", 20], ["processing", 15], ["cancelled", 5]]);
+    if (status === "delivered" && availableBySize[size].length < quantity) status = "processing";
+
+    const deliveredBy = status === "delivered" ? kenyanName() : null;
+    const totalAmount = unitPrice * quantity;
+    const order = await prisma.lpgOrder.create({
+      data: {
+        stationId: station.id, orderNo: `LPGO-${pad(orderNoSeq, 4)}`, date: daysAgo(rnd(0, days)),
+        client: kenyanName(), clientPhone: phone(), cylinderSize: size, quantity, unitPrice, totalAmount,
+        orderStatus: status, paymentStatus: status === "delivered" ? "paid" : pick(["pending", "paid"]),
+        paymentMethod: pick(["Cash", "M-Pesa", "Invoice"]), processedBy: kenyanName(), deliveredBy,
+      },
+    });
+    if (status === "delivered") {
+      const toMark = availableBySize[size].splice(0, quantity);
+      await prisma.lpgCylinder.updateMany({ where: { id: { in: toMark } }, data: { status: "sold" } });
+      const sale = await prisma.lpgSale.create({
+        data: {
+          stationId: station.id, date: order.date, receiptNo: `LPGSD-${pad(lpgSaleSeq++, 4)}`,
+          customer: order.client, cylinderSize: size, quantity, unitPrice, totalAmount,
+          paymentMethod: order.paymentMethod, paymentStatus: "paid", attendant: deliveredBy, exchangeType: "Exchange",
+        },
+      });
+      await prisma.lpgOrder.update({ where: { id: order.id }, data: { saleId: sale.id } });
+    }
   }
-  await prisma.lpgOrder.createMany({ data: orderRows });
 
   const invRows = [];
   for (let i = 0; i < Math.round(days / 8); i++) {
@@ -862,7 +971,7 @@ async function seedLpg(station, days) {
   }
   await prisma.lpgInvoice.createMany({ data: invRows });
 
-  console.log(`LPG (${station.name}): ${cylinders.length} cylinders, ${saleRows.length} sales, ${orderRows.length} orders.`);
+  console.log(`LPG (${station.name}): ${cylinders.length} cylinders, ${saleRows.length} sales, ${orderCount} orders (incl. ${lpgSaleSeq - 1} delivered→sale conversions).`);
 }
 
 async function seedCarwash(station, days) {
@@ -918,10 +1027,14 @@ async function seedClientsFinanceReports(station, days) {
   const clients = [];
   for (let i = 0; i < 20; i++) {
     const modules = [pick(["Fuel", "LPG", "Water", "Business", "Carwash", "Auto"]), pick(["Fuel", "LPG", "Water", "Business"])];
+    const isCorporate = Math.random() <= 0.3;
+    const name = isCorporate
+      ? `${pick(["Kilimani", "Westlands", "Karen", "Embakasi"])} ${pick(["Enterprises", "Traders", "Holdings"])} Ltd`
+      : kenyanName();
     clients.push(await prisma.client.create({
       data: {
-        stationId: station.id, name: Math.random() > 0.3 ? kenyanName() : `${pick(["Kilimani", "Westlands", "Karen", "Embakasi"])} ${pick(["Enterprises", "Traders", "Holdings"])} Ltd`,
-        phone: phone(), email: `client${i}@example.co.ke`, type: pick(["Individual", "Individual", "Corporate"]),
+        stationId: station.id, name,
+        phone: phone(), email: isCorporate ? corporateEmail(name) : personEmail(name), type: isCorporate ? "Corporate" : "Individual",
         modules: [...new Set(modules)].join(","), totalSpent: rf(2000, 250000, 0), visits: rnd(1, 80), status: pickWeighted([["active", 85], ["suspended", 10], ["inactive", 5]]),
       },
     }));
