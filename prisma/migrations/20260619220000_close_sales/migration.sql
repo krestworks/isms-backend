@@ -20,25 +20,25 @@ ALTER TABLE `PurchaseOrderItem` DROP FOREIGN KEY `PurchaseOrderItem_poId_fkey`;
 ALTER TABLE `StockMovement` DROP FOREIGN KEY `StockMovement_itemId_fkey`;
 
 -- DropIndex
-DROP INDEX `GoodsReceipt_poId_fkey` ON `goodsreceipt`;
+DROP INDEX `GoodsReceipt_poId_fkey` ON `GoodsReceipt`;
 
 -- DropIndex
-DROP INDEX `GoodsReceiptItem_grnId_fkey` ON `goodsreceiptitem`;
+DROP INDEX `GoodsReceiptItem_grnId_fkey` ON `GoodsReceiptItem`;
 
 -- DropIndex
-DROP INDEX `GoodsReceiptItem_itemId_fkey` ON `goodsreceiptitem`;
+DROP INDEX `GoodsReceiptItem_itemId_fkey` ON `GoodsReceiptItem`;
 
 -- DropIndex
-DROP INDEX `PurchaseOrder_supplierId_fkey` ON `purchaseorder`;
+DROP INDEX `PurchaseOrder_supplierId_fkey` ON `PurchaseOrder`;
 
 -- DropIndex
-DROP INDEX `PurchaseOrderItem_itemId_fkey` ON `purchaseorderitem`;
+DROP INDEX `PurchaseOrderItem_itemId_fkey` ON `PurchaseOrderItem`;
 
 -- DropIndex
-DROP INDEX `PurchaseOrderItem_poId_fkey` ON `purchaseorderitem`;
+DROP INDEX `PurchaseOrderItem_poId_fkey` ON `PurchaseOrderItem`;
 
 -- DropIndex
-DROP INDEX `StockMovement_itemId_fkey` ON `stockmovement`;
+DROP INDEX `StockMovement_itemId_fkey` ON `StockMovement`;
 
 -- AddForeignKey
 ALTER TABLE `PurchaseOrder` ADD CONSTRAINT `PurchaseOrder_supplierId_fkey` FOREIGN KEY (`supplierId`) REFERENCES `Supplier`(`id`) ON DELETE SET NULL ON UPDATE CASCADE;
