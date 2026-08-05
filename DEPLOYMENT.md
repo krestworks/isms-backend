@@ -157,7 +157,18 @@ A migration started applying and failed partway (or, for a single-statement `ALT
   - String literals inside dynamic SQL (`SET @ddl = '...'; PREPARE stmt FROM @ddl; EXECUTE stmt;`) — these are still real executed SQL, grep-and-fix them too
   - `information_schema` lookups comparing `table_name = 'literal'` — fix with `LOWER(table_name) = 'literal'` (lowercase literal) instead of matching an exact-case literal, since that's the one comparison that must work regardless of which way the target server's case-sensitivity goes, unlike a real DDL statement, which just needs to match whatever case that table was actually created with
 
-  Group every match by lowercased table name; flag any group with more than one distinct case variant. Then separately cross-check the resulting case for all 91 tables against `schema.prisma` model names (**not just internal self-consistency** — the first audit pass got every migration file internally consistent but missed that 4 tables, `ApprovalRequest`/`TrustedDevice`/`PayrollBatch`/`CareersApiKey`, had been *originally created* in a case that didn't match `schema.prisma` at all, which would have deployed clean and then failed at runtime instead). Finally, verify on a disposable scratch database (`CREATE DATABASE isms_migration_verify`, `DATABASE_URL=...isms_migration_verify npx prisma migrate deploy`, then drop it) — that's the only way to actually prove the full chain applies clean from empty, the same way a fresh production server will see it.
+  Group every match by lowercased table name; flag any group with more than one distinct case variant. Then separately cross-check the resulting case for all 91 tables against `schema.prisma` model names (**not just internal self-consistency** — an early audit pass got every migration file internally consistent but missed that 4 tables, `ApprovalRequest`/`TrustedDevice`/`PayrollBatch`/`CareersApiKey`, had been *originally created* in a case that didn't match `schema.prisma` at all, which would have deployed clean and then failed at runtime instead).
+
+  **Verify on a genuinely case-sensitive database, not a scratch database on your own machine — that's not sufficient on Windows/macOS.** A from-empty `migrate deploy` against a *local* scratch database only proves the SQL is syntactically valid; on Windows/macOS MySQL it will report success even with real case mismatches still in the file, because the local server doesn't enforce case sensitivity — this is exactly how two rounds of "verified, should work now" fixes each still had table-case bugs left in them. Use Docker instead, matching Linux's actual default:
+  ```bash
+  docker run -d --name isms-verify-mysql -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -e MYSQL_DATABASE=isms -p 3307:3306 mysql:8.0 --lower-case-table-names=0
+  # wait for it to be reachable (mysql -uroot -h127.0.0.1 -P3307 -e "SELECT 1"), then:
+  DATABASE_URL="mysql://root@localhost:3307/isms" npx prisma migrate deploy
+  DATABASE_URL="mysql://root@localhost:3307/isms" node prisma/seed.js
+  DATABASE_URL="mysql://root@localhost:3307/isms" node prisma/seed-demo.js   # exercises nearly every table — the real stress test
+  docker rm -f isms-verify-mysql   # when done
+  ```
+  Confirm `SHOW VARIABLES LIKE 'lower_case_table_names';` reports `0` before trusting the result — that's what makes this a real test instead of another false-positive.
 - **A column/constraint added `NOT NULL` with no default, on a table that already has rows.** MySQL can't backfill a value for existing rows without one. Prisma's own auto-generated warning comment at the top of the migration file (`/* Warnings: ... */`) will call this out explicitly if it's the cause.
 
 ### Migration drift ("the database doesn't match what migrations say it should")
